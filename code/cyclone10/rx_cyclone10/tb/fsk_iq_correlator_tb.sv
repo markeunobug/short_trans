@@ -33,7 +33,7 @@ module fsk_iq_correlator_tb;
 
     fsk_iq_correlator dut (
         .clk                  (clk),
-        .reset_n              (reset_n),
+        .reset_n              (reset_n), .soft_clear(1'b0),
         .sample_valid         (sample_valid),
         .sample_data          (sample_data),
         .confidence_threshold (confidence_threshold),

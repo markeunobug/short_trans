@@ -4,6 +4,8 @@
 #include <string.h>
 
 #define TRACE_BLOCK_MAX 192U
+#define TRACE_HEADER_BYTES 64U
+#define TRACE_RECORD_BYTES 48U
 static size_t text(uint8_t *out, size_t cap, const char *message)
 {
     size_t n = strlen(message);
@@ -52,6 +54,7 @@ size_t rx_trace_command(fpga_rx_spi_t *device, const char *command,
 {
     uint8_t probe[2], status[9], config[3], control;
     uint32_t args[3];
+    unsigned depth, count;
     uint8_t packet[12U + TRACE_BLOCK_MAX];
     size_t length;
     int formatted;
@@ -63,19 +66,32 @@ size_t rx_trace_command(fpga_rx_spi_t *device, const char *command,
         return text(output, capacity, "ERR TRACE UNSUPPORTED\r\n");
     if (fpga_rx_spi_read_registers(device, 0x32U, &probe[1], 1) != FPGA_RX_SPI_OK)
         return text(output, capacity, "ERR TRACE SPI\r\n");
-    if (probe[1] != 0xd1U)
+    if (probe[1] == 0xd1U)
+        depth = 512U;
+    else if (probe[1] == 0xd2U)
+        depth = 1024U;
+    else
         return text(output, capacity, "ERR TRACE UNSUPPORTED\r\n");
-    if (fpga_rx_spi_read_registers(device, 0x37U, status, sizeof status) != FPGA_RX_SPI_OK)
-        return text(output, capacity, "ERR TRACE SPI\r\n");
+    uint8_t status_after[3];
+    for (unsigned attempt = 0U; ; ++attempt) {
+        if (fpga_rx_spi_read_registers(device, 0x37U, status, sizeof status) != FPGA_RX_SPI_OK ||
+            fpga_rx_spi_read_registers(device, 0x37U, status_after, sizeof status_after) != FPGA_RX_SPI_OK)
+            return text(output, capacity, "ERR TRACE SPI\r\n");
+        if (memcmp(status, status_after, sizeof status_after) == 0) break;
+        if (attempt == 2U) return text(output, capacity, "ERR TRACE STATUS_CHANGED\r\n");
+    }
+    count = u16(status+1);
+    if (count > depth)
+        return text(output, capacity, "ERR TRACE COUNT\r\n");
     if (strcmp(command, "TRACE STATUS") == 0) {
         formatted = snprintf((char *)output, capacity,
-            "OK TRACE status=%u id=%u count=%u trigger=%u depth=512\r\n",
-            status[0], u16(status+5), u16(status+1), u16(status+7));
+            "OK TRACE status=%u id=%u count=%u trigger=%u depth=%u\r\n",
+            status[0], u16(status+5), count, u16(status+7), depth);
         return (formatted > 0 && (size_t)formatted < capacity) ? (size_t)formatted : 0;
     }
     if (strncmp(command, "TRACE ARM ", 10) == 0) {
         if (!rx_command_parse_u32_fields(command+10, args, 2) ||
-            args[0] == 0 || args[0] > 127 || args[1] > 511 || (status[0] & 1U))
+            args[0] == 0 || args[0] > 255 || args[1] >= depth || (status[0] & 1U))
             return text(output, capacity, "ERR TRACE ARG_OR_BUSY\r\n");
         config[0] = (uint8_t)args[0]; put16(config+1, (uint16_t)args[1]);
         if (fpga_rx_spi_write_registers(device, 0x34U, config, 3) != FPGA_RX_SPI_OK)
@@ -87,10 +103,11 @@ size_t rx_trace_command(fpga_rx_spi_t *device, const char *command,
     } else if (strcmp(command, "TRACE STOP") == 0) {
         control = 4;
     } else if (strncmp(command, "TRACE READ ", 11) == 0) {
+        const uint32_t capture_bytes = TRACE_HEADER_BYTES + (uint32_t)count * TRACE_RECORD_BYTES;
         if (!rx_command_parse_u32_fields(command+11, args, 3) ||
             !(status[0] & 4U) || args[0] != u16(status+5) ||
             args[2] == 0 || args[2] > TRACE_BLOCK_MAX ||
-            args[1] > 24640U || args[1] + args[2] > 64U + (uint32_t)u16(status+1)*48U)
+            args[1] >= capture_bytes || args[2] > capture_bytes - args[1])
             return text(output, capacity, "ERR TRACE RANGE_OR_ID\r\n");
         put16(config, (uint16_t)args[1]);
         if (fpga_rx_spi_write_registers(device, 0x3aU, config, 2) != FPGA_RX_SPI_OK)

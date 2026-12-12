@@ -363,6 +363,94 @@ void main() {
     }
     expect(lines, [line]);
   });
+  test('BER downloads the trace only for an undelivered sync trigger', () async {
+    final directory = Directory.systemTemp.createTempSync('ber-sync-trace-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final audit = BerFileAudit(directory);
+    final link = MockLink()..outcomes = ['good', 'lost', 'lost'];
+    final trace = Uint8List(64 + 3 * 48)..setAll(0, ascii.encode('DTR1'));
+    final header = ByteData.sublistView(trace);
+    trace[4] = 1;
+    trace[5] = 0x14;
+    trace[6] = 1;
+    header.setUint32(20, 48000, Endian.little);
+    header.setUint16(24, 48, Endian.little);
+    header.setUint16(26, 48, Endian.little);
+    header.setUint16(28, 3, Endian.little);
+    header.setUint16(30, 1, Endian.little);
+    header.setUint16(32, 2, Endian.little);
+    trace[34] = 128;
+    trace[38] = 6;
+    for (var i = 0; i < 3; i++) {
+      final at = 64 + 48 * i;
+      header.setUint32(at, 48 * i, Endian.little);
+      trace[at + 47] = 1;
+    }
+    header.setUint32(64 + 48 + 36, 1 << 19, Endian.little);
+    var traceId = 0;
+    var corruptBlock = true;
+    final traceCommands = <String>[];
+    final c = BerController(
+      command: (tx, cmd) async {
+        if (tx || !cmd.startsWith('TRACE ')) return link.command(tx, cmd);
+        traceCommands.add('$traceId $cmd');
+        if (cmd == 'TRACE ARM 128 64') {
+          traceId++;
+          return 'OK TRACE ACK';
+        }
+        if (cmd == 'TRACE STOP') return 'OK TRACE ACK';
+        if (cmd == 'TRACE STATUS') {
+          return traceId == 2
+              ? 'OK TRACE status=6 id=2 count=3 trigger=1 depth=512'
+              : 'OK TRACE status=1 id=$traceId count=0 trigger=65535 depth=512';
+        }
+        final fields = cmd.split(' ');
+        final offset = int.parse(fields[3]), length = int.parse(fields[4]);
+        if (corruptBlock) {
+          corruptBlock = false;
+          throw const FormatException('damaged trace CRC');
+        }
+        return 'TRACE_BLOCK ${fields[2]} $offset ${base64Encode(trace.sublist(offset, offset + length))}';
+      },
+      emergencyStop: (_, _) async {},
+      changed: () {},
+      auditFactory: () => audit,
+      now: () => link.time,
+      sleep: link.sleep,
+    );
+    await c.start(
+      const BerConfig(
+        count: 3,
+        batch: 1,
+        amplitude: 50,
+        receiveWait: Duration.zero,
+        captureSyncFailures: true,
+      ),
+    );
+    expect(c.error, isNull);
+    expect(c.state, 'complete');
+    expect(traceCommands.where((s) => s.contains('TRACE READ')), [
+      '2 TRACE READ 2 0 192',
+      '2 TRACE READ 2 0 192',
+      '2 TRACE READ 2 192 16',
+    ]);
+    expect(traceCommands.where((s) => s.contains('TRACE STOP')), [
+      '1 TRACE STOP',
+      '3 TRACE STOP',
+    ]);
+    final attempts = c.ledger!.attempts;
+    expect(attempts[0]!.failureTrace, isNull);
+    expect(attempts[2]!.failureTrace, isNull);
+    expect(attempts[1]!.failureTrace, 'sync_failure_seq_1_window_2.dtr');
+    expect(
+      File('${audit.path}/${attempts[1]!.failureTrace}').readAsBytesSync(),
+      trace,
+    );
+    expect(
+      File('${audit.path}/sync_failure_seq_1_window_2.csv').readAsStringSync(),
+      contains('SYNC_SEARCH_TIMEOUT'),
+    );
+  });
   test(
     'dual-port good/bad/identity/lost trial, exact stats and no SEND retry',
     () async {

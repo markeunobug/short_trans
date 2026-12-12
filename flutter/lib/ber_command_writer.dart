@@ -15,7 +15,10 @@ Future<void> writeBerCommand(
   if (command.isEmpty || command.codeUnits.any((b) => b < 0x20 || b > 0x7e)) {
     throw const FormatException('BER命令必须是单行ASCII文本');
   }
-  if (cancelPartialLine && command != 'STOP' && command != 'BER STOP') {
+  if (cancelPartialLine &&
+      command != 'STOP' &&
+      command != 'BER STOP' &&
+      command != 'TRACE STOP') {
     throw ArgumentError('仅停止命令允许清除未完成输入行');
   }
   final wait = sleep ?? Future<void>.delayed;

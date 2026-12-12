@@ -7,11 +7,13 @@
 // physical frame.  The upstream symbol synchronizer owns the 0xAAAA preamble;
 // this module consumes the first bit after that preamble through bit_valid.
 module fsk_frame_rx #(
+    parameter integer SHORT_SUPPORT = 0,
     parameter [15:0] SYNC_WORD = `FSK_SYNC_WORD,
     parameter integer BIT_TIMEOUT_CYCLES = 600000
 ) (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        short_mode,
     input  wire        bit_valid,
     input  wire        bit_value,
     input  wire        lock_lost,
@@ -46,6 +48,8 @@ module fsk_frame_rx #(
     localparam [3:0] ST_TIME        = 4'd6;
 
     localparam [3:0] PROTOCOL_VERSION_TIME = 4'd2;
+    localparam [3:0] PROTOCOL_VERSION_SHORT = 4'd3;
+    wire short_active = (SHORT_SUPPORT != 0) && short_mode;
     localparam [3:0] FRAME_TYPE_DATA      = 4'd0;
     localparam [3:0] FRAME_TYPE_TIME_BASE = 4'd1;
 
@@ -193,8 +197,9 @@ module fsk_frame_rx #(
                     ST_SEARCH_SYNC: begin
                         if (bit_valid) begin
                             next_sync = {sync_shift[14:0], bit_value};
-                            if (sync_bit_count == 5'd15) begin
-                                if (hamming16(next_sync, SYNC_WORD) <= 5'd1) begin
+                            if (sync_bit_count == (short_active ? 5'd7 : 5'd15)) begin
+                                if (short_active ? (next_sync[7:0] == 8'hD2) :
+                                    (hamming16(next_sync, SYNC_WORD) <= 5'd1)) begin
                                     state             <= ST_HEADER;
                                     sync_found        <= 1'b1;
                                     rx_byte_shift     <= 8'd0;
@@ -257,8 +262,16 @@ module fsk_frame_rx #(
                                             state        <= ST_SEARCH_SYNC;
                                             sync_shift   <= 16'd0;
                                             sync_bit_count <= 5'd0;
+                                        end else if ((short_active &&
+                                                     frame_version_type != {PROTOCOL_VERSION_SHORT, FRAME_TYPE_DATA}) ||
+                                                     (!short_active && frame_version_type[7:4] == PROTOCOL_VERSION_SHORT)) begin
+                                            header_error <= 1'b1;
+                                            state        <= ST_SEARCH_SYNC;
+                                            sync_shift   <= 16'd0;
+                                            sync_bit_count <= 5'd0;
                                         end else if (invalid_length ||
-                                                     (frame_payload_length > 8'd64)) begin
+                                                     (frame_payload_length > 8'd64) ||
+                                                     (short_active && frame_payload_length != 8'd4)) begin
                                             length_error <= 1'b1;
                                             state        <= ST_SEARCH_SYNC;
                                             sync_shift   <= 16'd0;

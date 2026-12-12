@@ -6,8 +6,8 @@ module ook_validation_vectors_tb;
  reg [7:0] seqs[0:1], lens[0:1], vts[0:1]; reg tv[0:1],base[0:1]; reg [7:0] payload[0:63]; integer payload_count=0;
  wire mv; wire [31:0] en; wire er,hb,bv,bval,locked,pre,loss; wire [3:0] phase; wire busy,sf,fv,gf;wire[7:0]vt,seq,len,pd;wire[31:0]ts;wire tsv,tbase,pv,last,he,le,ce,to;
  always #5 clk=~clk;
- ook_iq_correlator d(.clk(clk),.reset_n(reset_n),.sample_valid(sample_valid),.sample_data(sample_data),.metric_valid(mv),.energy(en),.energy_ready(er));
- ook_symbol_sync s(.clk(clk),.reset_n(reset_n),.metric_valid(mv),.energy(en),.low_threshold(400),.high_threshold(600),.parser_busy(busy),.hard_bit(hb),.bit_valid(bv),.bit_value(bval),.symbol_locked(locked),.candidate_active(),.preamble_detected(pre),.lock_lost(loss),.selected_phase(phase));
+ ook_iq_correlator d(.clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.sample_valid(sample_valid),.sample_data(sample_data),.metric_valid(mv),.energy(en),.energy_ready(er));
+ ook_symbol_sync s(.clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.metric_valid(mv),.energy(en),.low_threshold(400),.high_threshold(600),.parser_busy(busy),.hard_bit(hb),.bit_valid(bv),.bit_value(bval),.symbol_locked(locked),.candidate_active(),.preamble_detected(pre),.lock_lost(loss),.selected_phase(phase));
  fsk_frame_rx p(.clk(clk),.rst_n(reset_n),.bit_valid(bv),.bit_value(bval),.lock_lost(loss),.busy(busy),.sync_found(sf),.frame_valid(fv),.good_frame(gf),.frame_version_type(vt),.frame_sequence(seq),.frame_payload_length(len),.frame_timestamp(ts),.frame_timestamp_valid(tsv),.frame_is_time_base(tbase),.frame_payload_valid(pv),.frame_payload_data(pd),.frame_payload_last(last),.header_error(he),.length_error(le),.crc_error(ce),.timeout_error(to));
  always @(posedge clk) begin
   if(he || le || to) begin $display("FAIL unexpected parser error"); errors=errors+1; end

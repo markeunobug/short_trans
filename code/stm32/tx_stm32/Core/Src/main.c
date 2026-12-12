@@ -22,7 +22,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "fsk_tx.h"
+#include "offline_tx.h"
 #include "rs485_half_duplex.h"
+#include "../../../rs485_command_timing.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -65,7 +67,9 @@ static char fsk_uart_response[320];
 static uint16_t fsk_uart_line_length;
 static rs485_half_duplex_t rs485a;
 static uint8_t fsk_uart_irq_byte;
-static uint8_t fsk_uart_rx_ring[FSK_UART_RX_RING_SIZE];
+static volatile uint8_t fsk_uart_rx_ring[FSK_UART_RX_RING_SIZE];
+static volatile bool fsk_uart_rx_sync_lost;
+static bool fsk_uart_rx_corrupt;
 static volatile uint16_t fsk_uart_rx_head;
 static volatile uint16_t fsk_uart_rx_tail;
 static volatile uint32_t fsk_uart_error_count;
@@ -182,33 +186,87 @@ static void FskUart_SendDiagnostics(void)
   FskUart_Transmit(fsk_uart_diag_response);
 }
 
+static void FskUart_DiscardLine(void)
+{
+  fsk_uart_rx_corrupt = false;
+  fsk_uart_line_length = 0U;
+  fsk_uart_line_overflowed = 0U;
+  fsk_uart_line_total_length = 0U;
+}
+
+static void FskUart_DiscardInput(void)
+{
+  fsk_uart_rx_tail = fsk_uart_rx_head;
+  fsk_uart_rx_sync_lost = false;
+  FskUart_DiscardLine();
+}
+
+static void FskUart_EnsureReceive(void)
+{
+  if (huart1.RxState == HAL_UART_STATE_READY &&
+      HAL_UART_Receive_IT(&huart1, &fsk_uart_irq_byte, 1U) != HAL_OK)
+    ++fsk_uart_rearm_fail_count;
+}
+
+static bool FskUart_HandleBaud(const char *line)
+{
+  if (strncmp(line, "BAUD ", 5U) != 0)
+  {
+    return false;
+  }
+  FskTx_Status status;
+  const uint32_t old_baud = huart1.Init.BaudRate;
+  FskTx_GetStatus(&status);
+  const bool handled = rs485_half_duplex_handle_baud(
+      &rs485a, line, &fsk_uart_irq_byte, status.running == 0U,
+      FskUart_DiscardInput);
+  if (huart1.Init.BaudRate != old_baud)
+  {
+    FskTx_SetUartBaud(huart1.Init.BaudRate);
+  }
+  return handled;
+}
+
 static void FskUart_ProcessByte(uint8_t byte)
 {
+  if (byte == 0U) {
+    fsk_uart_rx_corrupt = true;
+    fsk_uart_line_length = 0U;
+    return;
+  }
+  if (fsk_uart_rx_corrupt) {
+    if (byte == '\r' || byte == '\n') {
+      FskUart_DiscardLine();
+      HAL_Delay(rs485_reply_guard_ms(huart1.Init.BaudRate));
+      FskUart_Transmit("ERR UART RX\r\n");
+    }
+    return;
+  }
   if ((byte == '\r') || (byte == '\n'))
   {
-    if (fsk_uart_line_length == 0U)
+    if (fsk_uart_line_length == 0U && fsk_uart_line_overflowed == 0U)
     {
-      if (fsk_uart_line_overflowed != 0U)
-      {
-        ++fsk_uart_line_overflow_count;
-        FskUart_RememberBadLine(fsk_uart_line, fsk_uart_line_length,
-                                fsk_uart_line_total_length);
-        fsk_uart_line_overflowed = 0U;
-        fsk_uart_line_total_length = 0U;
-      }
       return;
     }
 
-    HAL_Delay(1U);
+    HAL_Delay(rs485_reply_guard_ms(huart1.Init.BaudRate));
     fsk_uart_line[fsk_uart_line_length] = '\0';
     if (fsk_uart_line_overflowed != 0U)
     {
       ++fsk_uart_line_overflow_count;
       FskUart_RememberBadLine(fsk_uart_line, fsk_uart_line_length,
                               fsk_uart_line_total_length);
+      FskUart_Transmit("ERR LINE TOO LONG\r\n");
     }
-    if ((fsk_uart_line_overflowed == 0U) &&
-        (strcmp(fsk_uart_line, "UART DIAG") == 0))
+    else if (offline_tx_command(fsk_uart_line, fsk_uart_response, sizeof fsk_uart_response))
+    {
+      FskUart_Transmit(fsk_uart_response);
+    }
+    else if (FskUart_HandleBaud(fsk_uart_line))
+    {
+      // The baud handler has already sent its response.
+    }
+    else if (strcmp(fsk_uart_line, "UART DIAG") == 0)
     {
       FskUart_SendDiagnostics();
     }
@@ -260,9 +318,19 @@ static void FskUart_ProcessByte(uint8_t byte)
 
 static void FskUart_Service(void)
 {
-  while (fsk_uart_rx_tail != fsk_uart_rx_head)
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  if (fsk_uart_rx_sync_lost) {
+    FskUart_DiscardInput();
+    fsk_uart_rx_corrupt = true;
+  }
+  FskUart_EnsureReceive();
+  if (primask == 0U) __enable_irq();
+  while (!fsk_uart_rx_sync_lost && fsk_uart_rx_tail != fsk_uart_rx_head)
   {
+    __DMB();
     uint8_t byte = fsk_uart_rx_ring[fsk_uart_rx_tail];
+    __DMB();
     fsk_uart_rx_tail = (uint16_t)((fsk_uart_rx_tail + 1U) &
                                   FSK_UART_RX_RING_MASK);
     FskUart_ProcessByte(byte);
@@ -328,6 +396,7 @@ int main(void)
   (void)FskTx_Start();
 #endif
 
+  offline_tx_init();
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -338,6 +407,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     FskUart_Service();
+    offline_tx_service();
   }
   /* USER CODE END 3 */
 }
@@ -574,53 +644,44 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+static void FskUart_QueueByte(uint8_t byte)
+{
+  const uint16_t next = (uint16_t)((fsk_uart_rx_head + 1U) & FSK_UART_RX_RING_MASK);
+  if (next == fsk_uart_rx_tail) {
+    ++fsk_uart_overflow_count;
+    fsk_uart_rx_sync_lost = true;
+    return;
+  }
+  fsk_uart_rx_ring[fsk_uart_rx_head] = byte;
+  __DMB();
+  fsk_uart_rx_head = next;
+}
+
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-  if (huart == &huart1)
-  {
-    /* HAL's one-byte RxISR can call us with an error already set. Rearming
-       below clears ErrorCode, before HAL_UART_IRQHandler checks it again;
-       that path does not necessarily reach HAL_UART_ErrorCallback. */
-    uint32_t receive_error = huart->ErrorCode;
-    uint16_t next = (uint16_t)((fsk_uart_rx_head + 1U) &
-                               FSK_UART_RX_RING_MASK);
-
-    if (receive_error != HAL_UART_ERROR_NONE)
-    {
-      FskUart_RecordHardwareErrors(receive_error);
+  if (huart == &huart1) {
+    const uint32_t error = huart->ErrorCode;
+    if (error != HAL_UART_ERROR_NONE) {
+    FskUart_RecordHardwareErrors(error);
       ++fsk_uart_error_count;
     }
-
-    if (next != fsk_uart_rx_tail)
-    {
-      fsk_uart_rx_ring[fsk_uart_rx_head] = fsk_uart_irq_byte;
-      fsk_uart_rx_head = next;
-    }
-    else
-    {
-      ++fsk_uart_overflow_count;
-    }
-
-    if (HAL_UART_Receive_IT(&huart1, &fsk_uart_irq_byte, 1U) != HAL_OK)
-    {
-      ++fsk_uart_error_count;
-      ++fsk_uart_rearm_fail_count;
-    }
+    FskUart_QueueByte(error == HAL_UART_ERROR_NONE ? fsk_uart_irq_byte : 0U);
+    FskUart_EnsureReceive();
   }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-  if (huart == &huart1)
-  {
-    uint32_t error = huart->ErrorCode;
+  if (huart == &huart1) {
+    const uint32_t error = huart->ErrorCode;
+    if (error != HAL_UART_ERROR_NONE) {
     FskUart_RecordHardwareErrors(error);
-    ++fsk_uart_error_count;
-    __HAL_UART_CLEAR_OREFLAG(&huart1);
-    if (HAL_UART_Receive_IT(&huart1, &fsk_uart_irq_byte, 1U) != HAL_OK)
-    {
-      ++fsk_uart_rearm_fail_count;
+      ++fsk_uart_error_count;
+      FskUart_QueueByte(0U);
     }
+    __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_NEF |
+                                 UART_CLEAR_FEF | UART_CLEAR_PEF);
+    FskUart_EnsureReceive();
   }
 }
 

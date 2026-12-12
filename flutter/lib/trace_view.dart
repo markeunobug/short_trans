@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'trace_controller.dart';
 import 'trace_data.dart';
+import 'trace_packet.dart';
 
 class TraceView extends StatefulWidget {
   const TraceView({
@@ -20,15 +21,8 @@ class _TraceViewState extends State<TraceView> {
   int _cursor = 0;
   RangeValues _range = const RangeValues(0, 1);
   bool _logEnergy = false;
-  static const triggers = {
-    1: '手动',
-    2: '载波出现',
-    4: '锁定',
-    8: '失锁',
-    16: 'CRC 错误',
-    32: '正确帧',
-    64: '同步字',
-  };
+  TraceCapture? _decodedCapture;
+  TracePackets? _decodedPackets;
   void message(String text) {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
@@ -83,7 +77,9 @@ class _TraceViewState extends State<TraceView> {
     if (selected == null || selected.trim().isEmpty) return;
     try {
       final file = File(selected.trim());
-      if (await file.length() > 24640) throw const FormatException('文件过大');
+      if (await file.length() > TraceCapture.maxFileBytes) {
+        throw const FormatException('文件过大');
+      }
       final capture = TraceCapture.parse(await file.readAsBytes());
       if (!mounted) return;
       _range = const RangeValues(0, 1);
@@ -101,6 +97,16 @@ class _TraceViewState extends State<TraceView> {
   Widget build(BuildContext context) {
     final ctl = widget.controller;
     final capture = ctl.capture;
+    if (!identical(_decodedCapture, capture)) {
+      _decodedCapture = capture;
+      _decodedPackets = capture == null ? null : TracePackets(capture);
+    }
+    final decoded = _decodedPackets;
+    final triggerPacket = capture == null ? null : decoded?.atTrigger(capture);
+    final bytes = [
+      if (decoded != null)
+        for (final packet in decoded.packets) ...packet.bytes,
+    ];
     final records = capture?.records ?? <TraceRecord>[];
     final first = records.isEmpty
         ? 0
@@ -109,6 +115,9 @@ class _TraceViewState extends State<TraceView> {
         ? 0
         : (_range.end * (records.length - 1)).round();
     final cursor = _cursor.clamp(first, last);
+    final cursorByte = bytes
+        .where((byte) => byte.first <= cursor && cursor <= byte.last)
+        .firstOrNull;
     final selected = records.isEmpty ? null : records[cursor];
     final ook = capture?.mode == 2;
     Widget chart(
@@ -116,6 +125,7 @@ class _TraceViewState extends State<TraceView> {
       List<TraceSeries> series, {
       double height = 170,
       bool log = false,
+      bool byteLane = false,
     }) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -140,6 +150,7 @@ class _TraceViewState extends State<TraceView> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               void select(double x) {
+                if (constraints.maxWidth <= 90) return;
                 final t = ((x - 70) / (constraints.maxWidth - 90)).clamp(
                   0.0,
                   1.0,
@@ -160,6 +171,8 @@ class _TraceViewState extends State<TraceView> {
                       last,
                       cursor,
                       log,
+                      bytes: byteLane ? bytes : null,
+                      byteColor: Theme.of(context).colorScheme.primary,
                     ),
                   ),
                 ),
@@ -182,9 +195,10 @@ class _TraceViewState extends State<TraceView> {
               width: 170,
               child: DropdownButtonFormField<int>(
                 initialValue: ctl.triggerMask,
+                isExpanded: true,
                 decoration: const InputDecoration(labelText: '触发条件'),
                 items: [
-                  for (final t in triggers.entries)
+                  for (final t in traceTriggers.entries)
                     DropdownMenuItem(value: t.key, child: Text(t.value)),
                 ],
                 onChanged: ctl.running
@@ -198,7 +212,14 @@ class _TraceViewState extends State<TraceView> {
                 initialValue: ctl.postTriggerMs,
                 decoration: const InputDecoration(labelText: '触发后 / ms'),
                 items: [
-                  for (final n in [0, 64, 128, 256, 511])
+                  for (final n in [
+                    0,
+                    64,
+                    128,
+                    256,
+                    511,
+                    TraceCapture.maxDepth - 1,
+                  ])
                     DropdownMenuItem(value: n, child: Text('$n')),
                 ],
                 onChanged: ctl.running
@@ -266,6 +287,13 @@ class _TraceViewState extends State<TraceView> {
           Text(
             'Shift ${capture.header.getUint8(7)}  |  Margin Q4.4 ${capture.header.getUint8(8)}  |  Offset ${capture.offsetUnits} (${capture.offsetUnits * 256})  |  Confidence ${capture.header.getUint8(9)}${ook ? '  |  LOW ${capture.low} / HIGH ${capture.high}' : ''}',
           ),
+          const SizedBox(height: 8),
+          Text(
+            '本次抓包 · ${decoded!.triggerLabel} · 设定触发后 ${decoded.postTriggerMs} ms'
+            '${capture.interrupted ? ' · 采集中断' : ''}',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          Text(_triggerDetails(capture, decoded, triggerPacket)),
         ],
         if (records.isEmpty)
           const SizedBox(
@@ -354,33 +382,52 @@ class _TraceViewState extends State<TraceView> {
                 (r) => r.confidenceThreshold.toDouble(),
               ),
             ], height: 140),
-          chart('判决 / 锁定 / 采样', [
-            TraceSeries(
-              '硬判决',
-              Colors.teal,
-              (r) => r.flag(0) ? 1 : 0,
-              step: true,
-            ),
-            TraceSeries(
-              '锁定 (+2)',
-              Colors.blue,
-              (r) => r.flag(2) ? 3 : 2,
-              step: true,
-            ),
-            TraceSeries(
-              '符号采样 (+4)',
-              Colors.deepOrange,
-              (r) =>
-                  r.flag(3) && !r.flag(17) ? (r.flag(4) ? 5 : 4) : double.nan,
-              dots: true,
-            ),
-            TraceSeries(
-              '重放 (+6)',
-              Colors.purple,
-              (r) => r.flag(17) ? 6 : double.nan,
-              dots: true,
-            ),
-          ], height: 170),
+          chart(
+            '判决 / 锁定 / 采样',
+            [
+              TraceSeries(
+                '硬判决',
+                Colors.teal,
+                (r) => r.flag(0) ? 1 : 0,
+                step: true,
+              ),
+              TraceSeries(
+                '锁定 (+2)',
+                Colors.blue,
+                (r) => r.flag(2) ? 3 : 2,
+                step: true,
+              ),
+              TraceSeries(
+                '符号采样 (+4)',
+                Colors.deepOrange,
+                (r) =>
+                    r.flag(3) && !r.flag(17) ? (r.flag(4) ? 5 : 4) : double.nan,
+                dots: true,
+              ),
+              TraceSeries(
+                '重放 (+6)',
+                Colors.purple,
+                (r) => r.flag(17) ? 6 : double.nan,
+                dots: true,
+              ),
+            ],
+            height: 196,
+            byteLane: true,
+          ),
+          Text(
+            cursorByte == null
+                ? (bytes.isEmpty
+                      ? '字节轨：窗口内没有可对齐的完整字节'
+                      : '字节轨：移动光标或点击色块查看字段、十六进制和二进制')
+                : '${cursorByte.inferred ? '推定 · ' : ''}${cursorByte.field} · 0x${cursorByte.hex} · ${cursorByte.bits}'
+                      ' · ${capture.timeMs(records[cursorByte.first]).toStringAsFixed(1)}'
+                      '～${capture.timeMs(records[cursorByte.last]).toStringAsFixed(1)} ms',
+          ),
+          if (bytes.any(
+            (byte) => byte.inferred && byte.first <= last && byte.last >= first,
+          ))
+            const Text('带 ? 的字节由帧尾向前回推，字段及是否属于本帧待确认。'),
+          const SizedBox(height: 12),
           Text('事件', style: Theme.of(context).textTheme.titleSmall),
           for (var i = first; i <= last; i++)
             if (records[i].events.isNotEmpty)
@@ -402,6 +449,39 @@ class _TraceViewState extends State<TraceView> {
         ],
       ],
     );
+  }
+
+  String _triggerDetails(
+    TraceCapture capture,
+    TracePackets decoded,
+    TracePacket? packet,
+  ) {
+    if (capture.triggerIndex >= capture.records.length) return '此次采集未触发';
+    final trigger = capture.records[capture.triggerIndex];
+    if ((decoded.mask & 128) != 0 && trigger.flag(19)) {
+      return '符号锁定后同步搜索超时';
+    }
+    if (packet == null) {
+      if ((decoded.mask & 8) != 0 && trigger.flag(6)) {
+        return '触发点失锁，窗口内没有已对齐的关联包';
+      }
+      if ((decoded.mask & 6) != 0) return '窗口内未找到与此次捕获关联的同步字';
+      return '触发点没有可关联的包';
+    }
+    final inferredCount = packet.bytes.where((byte) => byte.inferred).length;
+    return [
+      if (packet.sync == null)
+        '同步位置未记录'
+      else
+        '同步 ${capture.timeMs(capture.records[packet.sync!]).toStringAsFixed(1)} ms',
+      packet.end?.label ?? '窗口内未记录帧结局',
+      '${packet.bytes.length - inferredCount} 个可对齐字节',
+      if (inferredCount > 0) '$inferredCount 个回推字节',
+      for (final byte in packet.bytes)
+        if (byte.field == '序号' || byte.field == '载荷长度')
+          '${byte.field} ${byte.value}',
+      if (packet.alignmentLost) '部分符号无法逐位还原',
+    ].join(' · ');
   }
 }
 
@@ -426,16 +506,26 @@ class TracePlot extends CustomPainter {
     this.first,
     this.last,
     this.cursor,
-    this.log,
-  );
+    this.log, {
+    this.bytes,
+    this.byteColor = Colors.teal,
+  });
   final TraceCapture capture;
   final List<TraceSeries> series;
   final int first, last, cursor;
   final bool log;
+  final List<TraceByte>? bytes;
+  final Color byteColor;
   double value(double v) => log ? math.log(1 + math.max(0, v)) / math.ln10 : v;
   @override
   void paint(Canvas canvas, Size size) {
-    final box = Rect.fromLTRB(70, 12, size.width - 20, size.height - 26);
+    final byteLane = bytes;
+    final box = Rect.fromLTRB(
+      70,
+      12,
+      size.width - 20,
+      size.height - (byteLane == null ? 26 : 52),
+    );
     if (box.width <= 0) return;
     var lo = double.infinity, hi = double.negativeInfinity;
     for (final s in series) {
@@ -488,11 +578,15 @@ class TracePlot extends CustomPainter {
         Offset(0, yy - 6),
       );
     }
+    final axisY = box.bottom + (byteLane == null ? 6 : 32);
     for (var i = 0; i < 3; i++) {
       final n = first + ((last - first) * i / 2).round();
       text(
         '${capture.timeMs(capture.records[n]).toStringAsFixed(1)} ms',
-        Offset((x(n) - 20).clamp(box.left, box.right - 56), box.bottom + 6),
+        Offset(
+          (x(n) - 20).clamp(box.left, math.max(box.left, box.right - 56)),
+          axisY,
+        ),
       );
     }
     canvas.save();
@@ -542,6 +636,49 @@ class TracePlot extends CustomPainter {
         ..strokeWidth = 1,
     );
     canvas.restore();
+
+    if (byteLane != null) {
+      final top = box.bottom + 5;
+      text('字节 · HEX', Offset(0, top + 3));
+      for (final byte in byteLane) {
+        if (byte.last < first || byte.first > last) continue;
+        final left = x(math.max(first, byte.first));
+        final right = x(math.min(last, byte.last));
+        final selected = byte.first <= cursor && cursor <= byte.last;
+        final color = byte.inferred ? Colors.deepOrange.shade700 : byteColor;
+        final rect = Rect.fromLTRB(
+          left,
+          top,
+          math.min(box.right, math.max(left + 1, right)),
+          top + 21,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, const Radius.circular(4)),
+          Paint()..color = color.withValues(alpha: selected ? 0.32 : 0.15),
+        );
+        if (rect.width >= (byte.inferred ? 30 : 22)) {
+          final label = TextPainter(
+            text: TextSpan(
+              text: byte.inferred ? '?${byte.hex}' : byte.hex,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          label.paint(
+            canvas,
+            Offset(
+              rect.center.dx - label.width / 2,
+              rect.center.dy - label.height / 2,
+            ),
+          );
+          label.dispose();
+        }
+      }
+    }
   }
 
   @override

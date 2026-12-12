@@ -47,6 +47,7 @@ module ook_spi_config_tb;
     );
 
     spi_register_bank u_bank (
+        .frame_ingress_abort(1'b0),
         .clk_sys(clk_sys), .rst_sys_n(rst_sys_n), .bus_address(bus_address),
         .bus_read_preload(bus_read_preload), .bus_read_strobe(bus_read_strobe),
         .bus_read_data(bus_read_data), .bus_write_strobe(bus_write_strobe),
@@ -154,6 +155,19 @@ module ook_spi_config_tb;
         check_byte(rx_mode_active, 8'd1, "reset active FSK");
         check_u32(ask_low_active, 32'd400, "reset low");
         check_u32(ask_high_active, 32'd600, "reset high");
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'd2,"default V2 frame format");
+        rx_busy = 1'b1;
+        spi_write_one(7'h1b,8'd3);
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'h82,"pending leaves applied V2");
+        spi_write_one(7'h1b,8'd0);
+        rx_busy = 1'b0;
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'd2,"cancel leaves V2");
+        spi_write_one(7'h1b,8'd3);
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'd3,"V3 frame format readback");
+        spi_write_one(7'h1b,8'd4);
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'd3,"invalid format ignored");
+        spi_write_one(7'h1b,8'd2);
+        spi_read_one(7'h1b,rx_byte); check_byte(rx_byte,8'd2,"V2 frame format restored");
 
         // Pending snapshots its original shadows. Later shadow edits cannot alter it.
         rx_busy=1;

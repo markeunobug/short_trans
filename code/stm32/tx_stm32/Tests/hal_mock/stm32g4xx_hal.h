@@ -5,6 +5,7 @@
 
 typedef enum { HAL_OK = 0, HAL_ERROR = 1 } HAL_StatusTypeDef;
 typedef struct { volatile uint32_t CCR; } DMA_Channel_TypeDef;
+#define DMA_CCR_EN 1U
 typedef struct { uint32_t PeriphDataAlignment; uint32_t MemDataAlignment; uint32_t Mode; } DMA_InitTypeDef;
 typedef struct DMA_HandleTypeDef { DMA_Channel_TypeDef *Instance; DMA_InitTypeDef Init; void *Parent; uint32_t ErrorCode; uint32_t Counter; } DMA_HandleTypeDef;
 typedef struct { uint32_t unused; } DAC_TypeDef;

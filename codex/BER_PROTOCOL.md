@@ -251,7 +251,7 @@ commands keep their previous writer. SEND is still exactly once per attempt;
 ACK is not completion, run/mode/DMA/HAL and final physical guard checks remain.
 
 On an unresolved session only best-effort emergency stop is allowed. Before
-STOP/BER STOP, the writer submits 160 backspaces (2 ms apart), a newline and
+STOP, BER STOP or TRACE STOP, the writer submits 160 backspaces (2 ms apart), a newline and
 100 ms wait. Both current firmware line parsers accept backspace and bound their
 input to <=160 bytes. This erases a retained command BEFORE adding a delimiter;
 just prefixing newline could execute a pending SEND whose terminator was lost.
@@ -396,7 +396,8 @@ frame timeout, search timeout, chain unavailable, external flag rise, clip rise,
 window ARM, window end, header accepted, enter Payload, enter CRC, parser-state
 change. Simultaneous events share one record. Parser state values:
 0 search sync, 1 header, 2 Payload, 3 CRC-high, 4 CRC-low, 5 emit, 6 time field.
-Symbol state: 0 carrier search, 1 preamble/phase search, 2 locked.
+Symbol state: 0 carrier search, 1 preamble/phase search, 2 locked,
+3 waiting for idle before reacquisition after a frame ends or a sync search times out.
 Payload byte index is parser-local progress; only interpret it in the matching
 parser state, not as a verified count of correctly received bits.
 
@@ -424,3 +425,20 @@ counts and timestamped events including parser/symbol state and Payload progress
 failure_evidence list. `failure_evidence.json` separately exports that list.
 Aborted/unfinished attempts remain visible. No unsynchronized/lost bits are
 invented, and existing conditional Payload BER/PER/coverage formulas are unchanged.
+
+### Optional sync failure waveform
+
+Enable **同步失败时自动保存波形** in the online BER page with the updated
+RX FPGA and RX MCU. Before each DATA send, BER arms the existing Trace with
+`TRACE ARM 128 64`. Only the FSK sync-search budget expiring after symbol lock
+triggers the ring. The FPGA keeps up to 447 pre-trigger records, the trigger
+record and 64 post-trigger records at nominal 1 ms intervals.
+Build the FPGA for this mode with SignalTap disabled in the build configuration
+to leave room for the receiver and Trace logic on the Cyclone 10 device.
+
+BER reads the waveform only for an undelivered attempt with a frozen matching
+trigger. The existing binary Trace transport is used after normal receive and
+observer collection. The report associates the `sync_failure_seq_*_window_*`
+DTR and CSV with the attempt's sequence and observation window. Those files
+contain demodulator metrics and bit decisions. TX and RX timing can include the
+extra control commands and, on failure, the time spent downloading the trace.

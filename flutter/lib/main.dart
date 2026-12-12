@@ -8,6 +8,7 @@ import 'ber_controller.dart';
 import 'ber_view.dart';
 import 'power_scan_controller.dart';
 import 'power_scan_view.dart';
+import 'offline_trial_view.dart';
 import 'ber_command_writer.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -156,6 +157,12 @@ class TxParsedStatus {
   int? get baseSeconds => int.tryParse(fields['base_s'] ?? '');
   int? get lastError => int.tryParse(fields['err'] ?? '');
   int? get dmaErrors => int.tryParse(fields['dmaerr'] ?? '');
+  String? transmissionTypeFrom(TxParsedStatus before) {
+    if (mode != 5) return mode == null ? null : modeText;
+    if (timeBasePending != false || before.timeBasePending == null) return null;
+    return before.timeBasePending! ? 'TIME_BASE' : 'DATA';
+  }
+
   String get modeText =>
       const [
         '静默',
@@ -164,6 +171,8 @@ class TxParsedStatus {
         '交替测试',
         'PRBS 测试',
         '数据包',
+        '扫频单音',
+        '1800 Hz 载波',
       ].elementAtOrNull(mode ?? -1) ??
       '未知';
   String get summary => fields.isEmpty
@@ -179,7 +188,7 @@ extension<T> on List<T> {
 class TxHistoryRecord {
   final DateTime time;
   final String type;
-  final String payload;
+  final String? payload;
   final String result;
   const TxHistoryRecord(this.time, this.type, this.payload, this.result);
 }
@@ -258,6 +267,7 @@ class RxDataRecord {
   final int? timestampMs;
   final int? sequence;
   final int? frameType;
+  final int? recordId;
 
   const RxDataRecord({
     required this.receivedAt,
@@ -266,6 +276,7 @@ class RxDataRecord {
     required this.timestampMs,
     required this.sequence,
     required this.frameType,
+    this.recordId,
   });
 
   int get byteLength => payloadHex.length ~/ 2;
@@ -277,7 +288,9 @@ class RxDataRecord {
       : RegExp(
           r'.{1,2}',
         ).allMatches(payloadHex).map((m) => m.group(0)).join(' ');
-  String get identity => '$timestampMs|$sequence|$frameType|$payloadHex';
+  String get identity => recordId == null
+      ? '$timestampMs|$sequence|$frameType|$payloadHex'
+      : '$recordId|$timestampMs|$sequence|$frameType|$payloadHex';
 }
 
 String formatDeviceTimestamp(int? timestampMs) {
@@ -289,54 +302,80 @@ String formatDeviceTimestamp(int? timestampMs) {
       '${p(value.hour)}:${p(value.minute)}:${p(value.second)}.${p(value.millisecond, 3)}';
 }
 
+const defaultSerialBaud = 115200;
+const supportedSerialBauds = [defaultSerialBaud, 57600, 38400, 19200, 9600];
+
+Duration serialReplyTimeout(Duration base, int baud, int maxReplyBytes) {
+  final wireBits = maxReplyBytes * 10;
+  int wireMicros(int rate) => (wireBits * 1000000 + rate - 1) ~/ rate;
+  return base +
+      Duration(microseconds: wireMicros(baud) - wireMicros(defaultSerialBaud));
+}
+
 class SerialChannel {
   SerialChannel({
     required this.onLine,
     this.onBlock,
+    this.onBlockError,
     this.onBytes,
     this.onSubmit,
   }) {
     _decoder = TraceSerialDecoder(
       onLine: onLine,
       onBlock: (bytes) => onBlock?.call(bytes),
+      onBlockError: onBlockError,
     );
   }
   final void Function(String) onLine;
   final void Function(Uint8List)? onBlock;
+  final void Function(FormatException)? onBlockError;
   final void Function(Uint8List)? onBytes;
   final void Function(List<int>)? onSubmit;
   late final TraceSerialDecoder _decoder;
-  void resetFraming() => _decoder.clear();
+  void expectTraceBlock() => _decoder.expectBlock();
+  void endTraceBlock() => _decoder.clear();
   SerialPort? _port;
   Timer? _poller;
-  bool _reading = false;
+  Future<void>? _pendingRead;
+  Future<void> _writeTail = Future<void>.value();
+  int _baud = defaultSerialBaud;
 
-  Future<void> open(String name) async {
+  Duration replyTimeout(Duration base, int maxReplyBytes) =>
+      serialReplyTimeout(base, _baud, maxReplyBytes);
+
+  Future<void> open(String name, int baud) async {
     await close();
-    final port = SerialPort(name, BaudRate: 115200, openNow: false);
-    await port.open();
+    final port = SerialPort(name, BaudRate: baud, openNow: false);
+    if (port.isOpened) throw StateError('串口已被占用');
+    try {
+      await port.open();
+      // Cached instances can have a different previous baud rate.
+      port.BaudRate = baud;
+      if (!port.isOpened) throw StateError('串口未打开');
+    } catch (_) {
+      port.close();
+      rethrow;
+    }
     _port = port;
-    _poller = Timer.periodic(
-      const Duration(milliseconds: 20),
-      (_) => _readAvailable(),
-    );
+    _baud = baud;
+    _poller = Timer.periodic(const Duration(milliseconds: 20), (_) {
+      _pendingRead ??= _readAvailable(
+        port,
+      ).whenComplete(() => _pendingRead = null);
+    });
   }
 
-  Future<void> _readAvailable() async {
-    final port = _port;
-    if (_reading || port == null) return;
-    _reading = true;
+  Future<void> _readAvailable(SerialPort port) async {
     try {
       final bytes = await port.readBytes(
         512,
         timeout: const Duration(milliseconds: 5),
       );
+      if (_port != port) return;
       onBytes?.call(bytes);
       _decoder.add(bytes);
     } catch (_) {
       // Short non-blocking reads can time out while no bytes are available.
-    } finally {
-      _reading = false;
     }
   }
 
@@ -346,7 +385,26 @@ class SerialChannel {
     bool cancelPartialLine = false,
   }) async {
     final port = _port;
-    if (port == null || !port.isOpened) throw StateError('串口未打开');
+    if (port == null) throw StateError('串口未打开');
+    final pending = _writeTail.then((_) async {
+      if (!identical(port, _port) || !port.isOpened) {
+        throw StateError('串口未打开');
+      }
+      await _writeLine(port, line, berPaced, cancelPartialLine);
+    });
+    _writeTail = pending.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return pending;
+  }
+
+  Future<void> _writeLine(
+    SerialPort port,
+    String line,
+    bool berPaced,
+    bool cancelPartialLine,
+  ) async {
     if (berPaced) {
       await writeBerCommand(
         line,
@@ -370,8 +428,11 @@ class SerialChannel {
   Future<void> close() async {
     _poller?.cancel();
     _poller = null;
-    _port?.close();
+    final port = _port;
     _port = null;
+    await _pendingRead;
+    await _writeTail;
+    port?.close();
     _decoder.clear();
   }
 }
@@ -390,8 +451,20 @@ class _HostPageState extends State<HostPage> {
   late final TraceController _trace;
   late final BerController _ber;
   late final PowerScanController _power;
-  bool get _testBusy => _ber.running || _power.running || _power.applying;
+  bool _offlineBusy = false;
+  bool _portBusy = false;
+  bool get _testBusy =>
+      _ber.running || _power.running || _power.applying || _offlineBusy;
+  bool get _pageBusy =>
+      _portBusy ||
+      _askConfigBusy ||
+      _sweepRunning ||
+      _trace.running ||
+      _testBusy ||
+      _clearingRxErrors ||
+      _manualTxBusy;
   bool get _canStartMeasurement =>
+      !_portBusy &&
       _txOpen &&
       _rxOpen &&
       _txPort != _rxPort &&
@@ -399,31 +472,47 @@ class _HostPageState extends State<HostPage> {
       !_trace.running &&
       !_askConfigBusy &&
       !_testBusy &&
+      !_clearingRxErrors &&
+      !_manualTxBusy &&
       _txReply == null &&
       _rxReply == null;
   List<String> _ports = [];
   String? _txPort;
   String? _rxPort;
+  int _txBaud = defaultSerialBaud;
+  int _rxBaud = defaultSerialBaud;
   bool _txOpen = false;
   bool _rxOpen = false;
   String _txStatus = '未连接';
   String _rxStatus = '未连接';
   TxParsedStatus _txParsed = const TxParsedStatus({});
   final _txHistory = <TxHistoryRecord>[];
-  String _txPayloadHex = '';
-  bool _txTimeBasePending = false;
+  String? _txPayloadHex;
+  bool _manualTxBusy = false;
   String _txLastResult = '等待操作';
   RxDeviceStatus _rxDeviceStatus = const RxDeviceStatus({});
   final _rxRecords = <RxDataRecord>[];
   String? _lastRxRecordIdentity;
+  bool? _readMetaSupported;
   Completer<String>? _txReply;
   Completer<String>? _rxReply;
   bool Function(String)? _txReplyMatcher;
   bool Function(String)? _rxReplyMatcher;
   int _pageIndex = 0;
+  final _visitedPages = <int>{0};
   bool _baselineView = false;
   bool _sweepRunning = false;
   bool _askConfigBusy = false;
+  bool _clearingRxErrors = false;
+  bool get _canClearRxErrors =>
+      _rxOpen &&
+      !_clearingRxErrors &&
+      !_testBusy &&
+      !_trace.running &&
+      !_sweepRunning &&
+      !_askConfigBusy &&
+      !_ber.requiresReconnect &&
+      _rxReply == null;
   bool _sweepCancelRequested = false;
   bool _subtractBaseline = true;
   int _sweepProgress = 0;
@@ -448,15 +537,15 @@ class _HostPageState extends State<HostPage> {
       onBytes: (bytes) => _ber.raw(false, bytes),
       onSubmit: (bytes) => _ber.rawTransmit(false, bytes),
       onBlock: (bytes) {
-        try {
-          final block = TraceBlock.parse(bytes);
-          _completeReply(
-            false,
-            'TRACE_BLOCK ${[block.id, block.offset, base64Encode(block.payload)].join(' ')}',
-          );
-        } on FormatException {
-          /* CRC failures are retried by the controller. */
-        }
+        final block = TraceBlock.parse(bytes);
+        _completeReply(
+          false,
+          'TRACE_BLOCK ${[block.id, block.offset, base64Encode(block.payload)].join(' ')}',
+        );
+      },
+      onBlockError: (error) {
+        final reply = _rxReply;
+        if (reply != null && !reply.isCompleted) reply.completeError(error);
       },
       onLine: (line) {
         _addLog(_rxLogs, 'RX', line);
@@ -474,7 +563,6 @@ class _HostPageState extends State<HostPage> {
                 : line == 'OK TRACE ACK'),
       ),
       readBlock: (id, offset, length) async {
-        _rx.resetFraming();
         final prefix = 'TRACE_BLOCK $id $offset ';
         final reply = await _request(
           false,
@@ -491,13 +579,27 @@ class _HostPageState extends State<HostPage> {
     );
     final berClock = Stopwatch()..start();
     _ber = BerController(
-      command: (isTx, cmd) => _request(
-        isTx,
-        cmd,
-        matcher: (line) => line.startsWith('OK') || line.startsWith('ERR'),
-        timeout: const Duration(seconds: 2),
-        strictWrite: true,
-      ),
+      command: (isTx, cmd) {
+        if (!isTx && cmd.startsWith('TRACE READ ')) {
+          final fields = cmd.split(' ');
+          final prefix = 'TRACE_BLOCK ${fields[2]} ${fields[3]} ';
+          return _request(
+            false,
+            cmd,
+            matcher: (line) =>
+                line.startsWith(prefix) || line.startsWith('ERR'),
+            timeout: const Duration(seconds: 2),
+            strictWrite: true,
+          );
+        }
+        return _request(
+          isTx,
+          cmd,
+          matcher: (line) => line.startsWith('OK') || line.startsWith('ERR'),
+          timeout: const Duration(seconds: 2),
+          strictWrite: true,
+        );
+      },
       emergencyStop: (isTx, cmd) => (isTx ? _tx : _rx).writeLine(
         cmd,
         berPaced: true,
@@ -532,6 +634,7 @@ class _HostPageState extends State<HostPage> {
 
   void _parseTxResponse(String line) {
     _completeReply(true, line);
+    if (!mounted) return;
     if (line.startsWith('OK')) {
       final fields = parseFields(line.substring(2));
       setState(() {
@@ -547,7 +650,7 @@ class _HostPageState extends State<HostPage> {
 
   void _parseRxResponse(String line) {
     _completeReply(false, line);
-    if (!line.startsWith('OK')) return;
+    if (!mounted || !line.startsWith('OK')) return;
     final body = line.substring(2).trim();
     if (body == 'DATA' || body.startsWith('DATA ')) {
       // READ formats an empty TIME_BASE as "DATA  time_valid=...". Extract
@@ -565,18 +668,25 @@ class _HostPageState extends State<HostPage> {
         return;
       }
       final readFields = parseFields(body);
+      if (readFields['valid'] == '0') return;
       final timestampMs = int.tryParse(readFields['timestamp_ms'] ?? '');
       final record = RxDataRecord(
         receivedAt: DateTime.now(),
         payloadHex: payload == '-' ? '' : payload,
         timeValid: readFields['time_valid'] == '1',
         timestampMs: timestampMs,
-        sequence: _rxDeviceStatus.sequence,
-        // The current firmware's READ response does not repeat seq/type.
-        // A non-empty payload is necessarily an ordinary DATA frame, so do
-        // not let a previous STATUS(type=1) relabel it as TIME_BASE.
-        frameType: payload.isNotEmpty ? 0 : _rxDeviceStatus.frameType,
+        sequence:
+            int.tryParse(readFields['seq'] ?? '') ?? _rxDeviceStatus.sequence,
+        frameType:
+            int.tryParse(readFields['type'] ?? '') ??
+            (payload.isNotEmpty ? 0 : _rxDeviceStatus.frameType),
+        recordId: int.tryParse(readFields['rx_id'] ?? ''),
       );
+      if (readFields['valid'] == null &&
+          record.payloadHex.isEmpty &&
+          !record.isTimeBase) {
+        return;
+      }
       if (record.identity != _lastRxRecordIdentity) {
         setState(() {
           _lastRxRecordIdentity = record.identity;
@@ -608,11 +718,17 @@ class _HostPageState extends State<HostPage> {
     required bool Function(String) matcher,
     Duration timeout = const Duration(seconds: 3),
     bool strictWrite = false,
+    bool paceBytes = false,
   }) async {
+    if (!mounted) throw StateError('串口会话已关闭');
     if (isTx ? _txReply != null : _rxReply != null) {
       throw StateError('${isTx ? 'TX' : 'RX'} 正在等待上一条命令');
     }
+    if (!strictWrite && (_portBusy || _testBusy || _ber.requiresReconnect)) {
+      throw StateError('测量正在运行或串口响应未决，请先停止/重连');
+    }
     final completer = Completer<String>();
+    completer.future.ignore();
     if (isTx) {
       _txReply = completer;
       _txReplyMatcher = matcher;
@@ -620,47 +736,184 @@ class _HostPageState extends State<HostPage> {
       _rxReply = completer;
       _rxReplyMatcher = matcher;
     }
+    final readsTraceBlock = !isTx && command.startsWith('TRACE READ ');
+    if (readsTraceBlock) _rx.expectTraceBlock();
     try {
-      await _send(isTx, command, strictWrite: strictWrite);
-      return await completer.future.timeout(timeout);
+      await _writeCommand(
+        isTx,
+        command,
+        paceBytes:
+            paceBytes ||
+            (strictWrite && (_testBusy || (isTx && _manualTxBusy))),
+      );
+      final channel = isTx ? _tx : _rx;
+      // Largest firmware responses, including UART DIAG and binary RX blocks.
+      return await completer.future.timeout(
+        channel.replyTimeout(timeout, isTx ? 512 : 384),
+      );
     } finally {
+      if (readsTraceBlock) _rx.endTraceBlock();
+      var released = false;
       if (isTx && identical(_txReply, completer)) {
         _txReply = null;
         _txReplyMatcher = null;
+        released = true;
       } else if (!isTx && identical(_rxReply, completer)) {
         _rxReply = null;
         _rxReplyMatcher = null;
+        released = true;
       }
+      if (released && mounted) setState(() {});
     }
   }
 
   void _refreshPorts() {
+    if (_portBusy) return;
     final ports =
         SerialPort.getAvailablePorts()
             .where((e) => e.isNotEmpty)
             .toSet()
             .toList()
           ..sort();
-    setState(() => _ports = ports);
+    if (!mounted) return;
+    final lostTx = _txOpen && !ports.contains(_txPort);
+    final lostRx = _rxOpen && !ports.contains(_rxPort);
+    for (final (lost, reply, channel) in [
+      (lostTx, _txReply, _tx),
+      (lostRx, _rxReply, _rx),
+    ]) {
+      if (lost) {
+        if (reply != null && !reply.isCompleted) {
+          reply.completeError(StateError('串口已断开'));
+        }
+        unawaited(channel.close());
+      }
+    }
+    setState(() {
+      _ports = ports;
+      if (lostTx) {
+        _txOpen = false;
+        _txStatus = '已断开';
+      }
+      if (lostRx) {
+        _rxOpen = false;
+        _rxStatus = '已断开';
+      }
+      if (!_txOpen && !ports.contains(_txPort)) _txPort = null;
+      if (!_rxOpen && !ports.contains(_rxPort)) _rxPort = null;
+    });
   }
 
   void _addLog(List<CommandLog> target, String direction, String text) {
     if (mounted) {
       setState(() {
         target.insert(0, CommandLog(DateTime.now(), direction, text));
-        if (_testBusy && target.length > 2000) target.removeLast();
+        if (target.length > 2000) target.removeLast();
       });
     }
   }
 
+  void _setPortState(
+    bool isTx, {
+    required bool connected,
+    required String status,
+  }) {
+    if (isTx) {
+      _txOpen = connected;
+      _txStatus = status;
+    } else {
+      _rxOpen = connected;
+      _rxStatus = status;
+    }
+  }
+
+  Future<void> _changeBaud(bool isTx, int? baud) async {
+    final oldBaud = isTx ? _txBaud : _rxBaud;
+    if (baud == null ||
+        baud == oldBaud ||
+        _pageBusy ||
+        _txReply != null ||
+        _rxReply != null) {
+      return;
+    }
+    final connected = isTx ? _txOpen : _rxOpen;
+    void selectBaud(int value) {
+      if (isTx) {
+        _txBaud = value;
+      } else {
+        _rxBaud = value;
+      }
+    }
+
+    if (!connected) {
+      setState(() => selectBaud(baud));
+      return;
+    }
+    final name = isTx ? _txPort! : _rxPort!;
+    final channel = isTx ? _tx : _rx;
+    setState(() => _portBusy = true);
+    var acknowledged = false;
+    try {
+      final ack = 'OK BAUD SET $baud';
+      final reply = await _request(
+        isTx,
+        'BAUD SET $baud',
+        matcher: (line) => line == ack || line.startsWith('ERR '),
+        strictWrite: true,
+        paceBytes: true,
+      );
+      if (reply != ack) {
+        _showError('${isTx ? 'TX' : 'RX'} 拒绝切换波特率（$reply）');
+        return;
+      }
+      acknowledged = true;
+      await channel.open(name, baud);
+      final expected = 'OK BAUD $baud';
+      final probe = await _request(
+        isTx,
+        'BAUD GET',
+        matcher: (line) =>
+            line.startsWith('OK BAUD ') || line.startsWith('ERR '),
+        strictWrite: true,
+        paceBytes: true,
+      );
+      if (probe != expected) throw StateError(probe);
+      if (!mounted) return;
+      setState(() {
+        selectBaud(baud);
+        _setPortState(isTx, connected: true, status: '已连接');
+      });
+    } catch (_) {
+      await channel.close();
+      if (!mounted) return;
+      setState(() {
+        selectBaud(acknowledged ? baud : oldBaud);
+        _setPortState(isTx, connected: false, status: '速率未确认，请重连');
+      });
+      _showError(
+        '${isTx ? 'TX' : 'RX'} 切换未确认。请分别尝试 $baud 或 $oldBaud；板卡复位后使用 $defaultSerialBaud。',
+      );
+    } finally {
+      if (mounted) setState(() => _portBusy = false);
+    }
+  }
+
   Future<void> _toggle(bool isTx) async {
-    if (_testBusy) return;
+    if (_pageBusy || (isTx ? _txReply != null : _rxReply != null)) return;
     final name = isTx ? _txPort : _rxPort;
     if (name == null) return;
     final channel = isTx ? _tx : _rx;
+    final otherOpen = isTx ? _rxOpen : _txOpen;
+    if (otherOpen && name == (isTx ? _rxPort : _txPort)) {
+      _showError('TX 和 RX 不能使用同一个串口');
+      return;
+    }
+    setState(() => _portBusy = true);
+    if (isTx) _txPayloadHex = null;
     try {
       if (isTx ? _txOpen : _rxOpen) {
         await channel.close();
+        if (!mounted) return;
         setState(() {
           if (isTx) {
             _txOpen = false;
@@ -671,8 +924,20 @@ class _HostPageState extends State<HostPage> {
           }
         });
       } else {
-        await channel.open(name);
+        await channel.open(name, isTx ? _txBaud : _rxBaud);
+        if (!mounted) {
+          await channel.close();
+          return;
+        }
         if (isTx) {
+          await _request(
+            true,
+            'STATUS',
+            matcher: (line) => line.startsWith('OK ') && line.contains('run='),
+            strictWrite: true,
+            paceBytes: true,
+          );
+          if (!mounted) return;
           setState(() {
             _txOpen = true;
             _txStatus = '已连接';
@@ -694,7 +959,10 @@ class _HostPageState extends State<HostPage> {
             timeout: const Duration(seconds: 2),
             strictWrite: true,
           );
+          if (!mounted) return;
           setState(() {
+            _lastRxRecordIdentity = null;
+            _readMetaSupported = null;
             _rxOpen = true;
             _rxStatus = '已连接';
           });
@@ -703,6 +971,7 @@ class _HostPageState extends State<HostPage> {
       }
     } catch (e) {
       await channel.close();
+      if (!mounted) return;
       setState(() {
         if (isTx) {
           _txOpen = false;
@@ -713,57 +982,187 @@ class _HostPageState extends State<HostPage> {
         }
       });
       _showError('$name：$e');
+    } finally {
+      if (mounted) setState(() => _portBusy = false);
     }
   }
 
-  Future<void> _send(
-    bool isTx,
-    String command, {
-    bool strictWrite = false,
-  }) async {
-    if (!strictWrite && (_testBusy || _ber.requiresReconnect)) {
+  Future<void> _send(bool isTx, String command) async {
+    if (_portBusy ||
+        _testBusy ||
+        _ber.requiresReconnect ||
+        (isTx ? _txReply != null : _rxReply != null)) {
       _showError('测量正在运行或串口响应未决，请先停止/重连');
       return;
     }
-    final logs = isTx ? _txLogs : _rxLogs;
-    _addLog(logs, 'TX', command);
     try {
-      await (isTx ? _tx : _rx).writeLine(
+      final reply = await _request(
+        isTx,
         command,
-        berPaced: strictWrite && _testBusy,
+        matcher: (line) =>
+            line.startsWith('ERR ') ||
+            (command == 'STATUS'
+                ? line.startsWith(isTx ? 'OK run=' : 'OK fpga=')
+                : line.startsWith('OK')),
       );
-      if (isTx) {
-        final payloadMatch = RegExp(r'^PAYLOAD\s+(.+)$').firstMatch(command);
-        if (payloadMatch != null) {
-          final value = payloadMatch.group(1)!.trim().toUpperCase();
-          _txPayloadHex = value == '-' ? '' : value;
-        } else if (command.startsWith('SET_TIME')) {
-          _txTimeBasePending = true;
-        } else if (command == 'TIME_BASE') {
-          _txTimeBasePending = true;
+      if (reply.startsWith('ERR ')) _showError(reply);
+    } catch (e) {
+      _showError(e.toString());
+    }
+  }
+
+  Future<void> _writeCommand(
+    bool isTx,
+    String command, {
+    bool paceBytes = false,
+  }) async {
+    _addLog(isTx ? _txLogs : _rxLogs, 'TX', command);
+    await (isTx ? _tx : _rx).writeLine(command, berPaced: paceBytes);
+    if (isTx && !_manualTxBusy && command.startsWith('PAYLOAD ')) {
+      _txPayloadHex = null;
+    }
+  }
+
+  Future<String> _manualTxRequest(String command) async {
+    final reply = await _request(
+      true,
+      command,
+      matcher: (line) =>
+          line.startsWith('ERR ') ||
+          (command == 'STATUS'
+              ? line.startsWith('OK run=')
+              : command == 'HELP'
+              ? line.startsWith('OK ')
+              : line == 'OK'),
+      strictWrite: true,
+    );
+    if (reply.startsWith('ERR ')) throw StateError('$command · $reply');
+    return reply;
+  }
+
+  Future<void> _readRxData() async {
+    if (!_rxOpen || _pageBusy || _rxReply != null || _ber.requiresReconnect) {
+      return;
+    }
+    Future<String> read(String command) => _request(
+      false,
+      command,
+      matcher: (line) => line.startsWith('OK DATA') || line.startsWith('ERR '),
+      strictWrite: true,
+    );
+    try {
+      if (_readMetaSupported != false) {
+        final reply = await read('READ META');
+        if (reply != 'ERR COMMAND') {
+          if (reply.startsWith('ERR ')) throw StateError(reply);
+          _readMetaSupported = true;
+          return;
+        }
+        _readMetaSupported = false;
+      }
+      final reply = await read('READ');
+      if (reply.startsWith('ERR ')) throw StateError(reply);
+    } catch (error) {
+      if (mounted) _showError('RX 读取失败：$error');
+    }
+  }
+
+  Future<void> _manualTx(String command, {String? time}) async {
+    if (!_txOpen || _pageBusy || _txReply != null || _ber.requiresReconnect) {
+      return;
+    }
+    setState(() => _manualTxBusy = true);
+    try {
+      if (time != null) {
+        await _manualTxRequest('SET_TIME $time');
+        await _manualTxRequest('MODE PACKET');
+      }
+      if (command == 'SEND') {
+        final before = TxParsedStatus(
+          parseFields(await _manualTxRequest('STATUS')),
+        );
+        await _manualTxRequest('SEND');
+        final sentAt = DateTime.now();
+        String? type;
+        String? payload;
+        try {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          final after = TxParsedStatus(
+            parseFields(await _manualTxRequest('STATUS')),
+          );
+          type = after.transmissionTypeFrom(before);
+          final knownPayload = _txPayloadHex;
+          if (type == 'DATA' &&
+              knownPayload != null &&
+              knownPayload.length ~/ 2 == after.payloadLength) {
+            payload = knownPayload;
+          }
+        } finally {
+          if (mounted) {
+            setState(
+              () => _txHistory.insert(
+                0,
+                TxHistoryRecord(
+                  sentAt,
+                  type ?? 'SEND',
+                  payload,
+                  type == null ? 'TX 已接受，帧类型未确认' : 'TX 已接受',
+                ),
+              ),
+            );
+          }
+        }
+      } else {
+        await _manualTxRequest(command);
+        if (command.startsWith('PAYLOAD ')) {
+          final payload = command.substring('PAYLOAD '.length);
+          _txPayloadHex = payload == '-' ? '' : payload;
         }
       }
-      if (isTx && command == 'SEND') {
-        final isTimeBase =
-            _txTimeBasePending || _txParsed.timeBasePending == true;
-        setState(
-          () => _txHistory.insert(
-            0,
-            TxHistoryRecord(
-              DateTime.now(),
-              isTimeBase ? 'TIME_BASE' : 'DATA',
-              isTimeBase ? '' : _txPayloadHex,
-              '已发送至 TX',
-            ),
-          ),
-        );
-        if (isTimeBase) _txTimeBasePending = false;
+    } on TimeoutException {
+      await _tx.close();
+      if (mounted) {
+        setState(() {
+          _txOpen = false;
+          _txStatus = '响应超时，请重连';
+        });
+        _showError('TX 响应超时，请重新连接 TX');
       }
-    } catch (e) {
-      if (strictWrite) {
-        rethrow;
+    } catch (error) {
+      if (mounted) _showError(error.toString());
+    } finally {
+      if (mounted) setState(() => _manualTxBusy = false);
+    }
+  }
+
+  Future<void> _clearRxErrors() async {
+    if (!_canClearRxErrors) return;
+    setState(() => _clearingRxErrors = true);
+    try {
+      final reply = await _request(
+        false,
+        'CLEAR_ERRORS',
+        matcher: (line) =>
+            line == 'OK' || line == 'ERR CLEAR_ERRORS' || line == 'ERR COMMAND',
+        strictWrite: true,
+      );
+      if (mounted) {
+        _showError(reply == 'OK' ? 'RX 已确认清除错误' : 'RX 清除错误失败（$reply）');
       }
-      _showError(e.toString());
+    } on TimeoutException {
+      // A late bare OK could otherwise satisfy the next measurement request.
+      await _rx.close();
+      if (mounted) {
+        setState(() {
+          _rxOpen = false;
+          _rxStatus = '清错响应超时，请重连';
+        });
+        _showError('RX 清除错误超时，请重新连接 RX');
+      }
+    } catch (error) {
+      if (mounted) _showError('RX 清除错误失败（$error）');
+    } finally {
+      if (mounted) setState(() => _clearingRxErrors = false);
     }
   }
 
@@ -771,9 +1170,10 @@ class _HostPageState extends State<HostPage> {
     required bool baseline,
     required int amplitude,
   }) async {
-    if (_sweepRunning ||
-        _askConfigBusy ||
-        _testBusy ||
+    if (!mounted ||
+        _pageBusy ||
+        _txReply != null ||
+        _rxReply != null ||
         _ber.requiresReconnect) {
       return;
     }
@@ -784,6 +1184,7 @@ class _HostPageState extends State<HostPage> {
 
     setState(() {
       _pageIndex = 1;
+      _visitedPages.add(1);
       _baselineView = baseline;
       _sweepRunning = true;
       _sweepCancelRequested = false;
@@ -805,7 +1206,7 @@ class _HostPageState extends State<HostPage> {
       }
 
       for (var frequency = 1500; frequency <= 2100; frequency += 20) {
-        if (_sweepCancelRequested) break;
+        if (!mounted || _sweepCancelRequested) break;
         _sweepSequence = (_sweepSequence + 1) & 0xffff;
         final sequence = _sweepSequence;
 
@@ -822,6 +1223,7 @@ class _HostPageState extends State<HostPage> {
           if (!tone.startsWith('OK')) throw StateError(tone);
         }
 
+        if (!mounted) return;
         setState(
           () => _sweepStatus = baseline
               ? '测量底噪 $frequency Hz'
@@ -948,22 +1350,54 @@ class _HostPageState extends State<HostPage> {
     }
   }
 
-  void _showError(String message) => ScaffoldMessenger.of(
-    context,
-  ).showSnackBar(SnackBar(content: Text(message)));
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _closeOnDispose(SerialChannel channel, String? stop) async {
+    try {
+      if (stop != null) await channel.writeLine(stop);
+    } catch (_) {
+      // Best effort when the port has already disconnected.
+    } finally {
+      await channel.close();
+    }
+  }
 
   @override
   void dispose() {
     _power.stop();
     _ber.stopRequested = true;
-    if (_testBusy) {
-      unawaited(_tx.writeLine('STOP').catchError((Object _) {}));
-      unawaited(_rx.writeLine('BER STOP').catchError((Object _) {}));
-    }
     _trace.stopRequested = true;
-    _tx.close();
-    _rx.close();
+    for (final reply in [_txReply, _rxReply]) {
+      if (reply != null && !reply.isCompleted) {
+        reply.completeError(StateError('串口会话已关闭'));
+      }
+    }
+    final berBusy = _ber.running || _power.running || _power.applying;
+    unawaited(
+      _closeOnDispose(
+        _tx,
+        _sweepRunning ? 'SWEEP OFF' : (berBusy ? 'STOP' : null),
+      ),
+    );
+    unawaited(
+      _closeOnDispose(
+        _rx,
+        _sweepRunning ? 'SWEEP STOP' : (berBusy ? 'BER STOP' : null),
+      ),
+    );
     super.dispose();
+  }
+
+  void _selectPage(int index) {
+    setState(() {
+      _pageIndex = index;
+      _visitedPages.add(index);
+    });
   }
 
   @override
@@ -980,14 +1414,13 @@ class _HostPageState extends State<HostPage> {
             ? '解调观测'
             : _pageIndex == 4
             ? 'FSK 误码率调试'
-            : '最佳发射幅度测试',
+            : _pageIndex == 5
+            ? '最佳发射幅度测试'
+            : '水下离线收发试验',
       ),
       actions: [
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 0),
+          onPressed: _pageBusy ? null : () => _selectPage(0),
           icon: Icon(
             Icons.swap_horiz,
             color: _pageIndex == 0
@@ -997,10 +1430,7 @@ class _HostPageState extends State<HostPage> {
           tooltip: '通信',
         ),
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 1),
+          onPressed: _pageBusy ? null : () => _selectPage(1),
           icon: Icon(
             Icons.show_chart,
             color: _pageIndex == 1
@@ -1010,26 +1440,17 @@ class _HostPageState extends State<HostPage> {
           tooltip: '扫频',
         ),
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 2),
+          onPressed: _pageBusy ? null : () => _selectPage(2),
           icon: const Icon(Icons.tune),
           tooltip: '调制与门限',
         ),
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 3),
+          onPressed: _pageBusy ? null : () => _selectPage(3),
           icon: const Icon(Icons.monitor_heart_outlined),
           tooltip: '解调观测',
         ),
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 4),
+          onPressed: _pageBusy ? null : () => _selectPage(4),
           icon: Icon(
             Icons.fact_check_outlined,
             color: _pageIndex == 4
@@ -1039,10 +1460,7 @@ class _HostPageState extends State<HostPage> {
           tooltip: 'BER 误码率',
         ),
         IconButton(
-          onPressed:
-              _askConfigBusy || _sweepRunning || _trace.running || _testBusy
-              ? null
-              : () => setState(() => _pageIndex = 5),
+          onPressed: _pageBusy ? null : () => _selectPage(5),
           icon: Icon(
             Icons.bolt,
             color: _pageIndex == 5
@@ -1052,66 +1470,119 @@ class _HostPageState extends State<HostPage> {
           tooltip: '功率扫描',
         ),
         IconButton(
+          onPressed: _pageBusy ? null : () => _selectPage(6),
+          icon: Icon(
+            Icons.storage_outlined,
+            color: _pageIndex == 6
+                ? Theme.of(context).colorScheme.primary
+                : null,
+          ),
+          tooltip: '离线试验',
+        ),
+        IconButton(
           onPressed: _testBusy ? null : _refreshPorts,
           icon: const Icon(Icons.refresh),
           tooltip: '刷新串口',
         ),
       ],
     ),
-    body: _pageIndex == 0
-        ? _buildCommunicationPage()
-        : _pageIndex == 1
-        ? _buildSweepPage()
-        : _pageIndex == 3
-        ? TraceView(
-            controller: _trace,
-            connected: _rxOpen && !_sweepRunning && !_askConfigBusy,
-          )
-        : _pageIndex == 5
-        ? PowerScanView(
-            controller: _power,
-            canStart: _canStartMeasurement,
-            connections: _buildTestConnections(),
-          )
-        : _pageIndex == 4
-        ? BerView(
-            controller: _ber,
-            connected: _txOpen && _rxOpen && _txPort != _rxPort,
-            canStart:
-                _txOpen &&
-                _rxOpen &&
-                _txPort != _rxPort &&
-                !_sweepRunning &&
-                !_trace.running &&
-                !_askConfigBusy &&
-                _txReply == null &&
-                _rxReply == null,
-            rxConnected:
-                _rxOpen &&
-                !_testBusy &&
-                !_ber.requiresReconnect &&
-                _rxReply == null,
-            connections: _buildTestConnections(),
-          )
-        : ListView(
-            padding: const EdgeInsets.all(12),
-            children: [
-              AskControls(
-                txConnected: _txOpen,
-                rxConnected: _rxOpen,
-                sweepRunning: _sweepRunning,
-                command: (isTx, command) => _request(
-                  isTx,
-                  command,
-                  matcher: (line) => askReplyMatches(command, line),
+    body: AbsorbPointer(
+      absorbing: _portBusy,
+      child: IndexedStack(
+        index: _pageIndex,
+        sizing: StackFit.expand,
+        children: [
+          for (var index = 0; index < 7; index++)
+            if (_visitedPages.contains(index))
+              ExcludeFocus(
+                excluding: index != _pageIndex,
+                child: TickerMode(
+                  enabled: index == _pageIndex,
+                  child: _buildPage(index),
                 ),
-                onBusy: (busy) {
-                  if (mounted) setState(() => _askConfigBusy = busy);
-                },
-              ),
-            ],
-          ),
+              )
+            else
+              const SizedBox.shrink(),
+        ],
+      ),
+    ),
   );
+
+  Widget _buildPage(int index) => index == 0
+      ? _buildCommunicationPage()
+      : index == 1
+      ? _buildSweepPage()
+      : index == 3
+      ? TraceView(
+          controller: _trace,
+          connected: _rxOpen && !_sweepRunning && !_askConfigBusy,
+        )
+      : index == 6
+      ? OfflineTrialView(
+          txConnected: _txOpen,
+          rxConnected: _rxOpen,
+          available:
+              !_pageBusy &&
+              !_ber.requiresReconnect &&
+              _txReply == null &&
+              _rxReply == null,
+          connections: _buildTestConnections(),
+          request: (tx, command, prefix) => _request(
+            tx,
+            command,
+            matcher: (line) => offlineReplyMatches(prefix, line),
+            strictWrite: true,
+          ),
+          onBusy: (busy) {
+            if (mounted) setState(() => _offlineBusy = busy);
+          },
+        )
+      : index == 5
+      ? PowerScanView(
+          controller: _power,
+          canStart: _canStartMeasurement,
+          connections: _buildTestConnections(),
+        )
+      : index == 4
+      ? BerView(
+          controller: _ber,
+          connected: _txOpen && _rxOpen && _txPort != _rxPort,
+          canStart:
+              _txOpen &&
+              _rxOpen &&
+              _txPort != _rxPort &&
+              !_sweepRunning &&
+              !_trace.running &&
+              !_askConfigBusy &&
+              !_clearingRxErrors &&
+              _txReply == null &&
+              _rxReply == null,
+          rxConnected:
+              _rxOpen &&
+              !_testBusy &&
+              !_clearingRxErrors &&
+              !_ber.requiresReconnect &&
+              _rxReply == null,
+          connections: _buildTestConnections(),
+        )
+      : ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            AskControls(
+              txConnected: _txOpen,
+              rxConnected: _rxOpen,
+              sweepRunning: _sweepRunning,
+              command: (isTx, command) => _request(
+                isTx,
+                command,
+                matcher: (line) => askReplyMatches(command, line),
+              ),
+              onBusy: (busy) {
+                if (mounted) setState(() => _askConfigBusy = busy);
+              },
+            ),
+          ],
+        );
 
   Widget _buildTestConnections() => LayoutBuilder(
     builder: (context, constraints) {
@@ -1137,6 +1608,8 @@ class _HostPageState extends State<HostPage> {
                     status: _txStatus,
                     onPortChanged: (v) => setState(() => _txPort = v),
                     onToggle: () => _toggle(true),
+                    baud: _txBaud,
+                    onBaudChanged: (baud) => _changeBaud(true, baud),
                   ),
                 ),
               ],
@@ -1149,7 +1622,7 @@ class _HostPageState extends State<HostPage> {
               children: [
                 const Text('RX 接收端'),
                 AbsorbPointer(
-                  absorbing: _testBusy,
+                  absorbing: _testBusy || _clearingRxErrors,
                   child: ConnectionCard(
                     ports: _ports,
                     selectedPort: _rxPort,
@@ -1157,7 +1630,13 @@ class _HostPageState extends State<HostPage> {
                     status: _rxStatus,
                     onPortChanged: (v) => setState(() => _rxPort = v),
                     onToggle: () => _toggle(false),
+                    baud: _rxBaud,
+                    onBaudChanged: (baud) => _changeBaud(false, baud),
                   ),
+                ),
+                OutlinedButton(
+                  onPressed: _canClearRxErrors ? _clearRxErrors : null,
+                  child: const Text('清除错误'),
                 ),
               ],
             ),
@@ -1177,7 +1656,11 @@ class _HostPageState extends State<HostPage> {
         logs: _txLogs,
         onPortChanged: (v) => setState(() => _txPort = v),
         onToggle: () => _toggle(true),
-        onSend: (v) => _send(true, v),
+        baud: _txBaud,
+        onBaudChanged: (baud) => _changeBaud(true, baud),
+        onSend: _manualTx,
+        onSynchronize: (time) => _manualTx('SEND', time: time),
+        commandBusy: _manualTxBusy,
         onClear: () => setState(_txLogs.clear),
         parsed: _txParsed,
         lastResult: _txLastResult,
@@ -1185,6 +1668,7 @@ class _HostPageState extends State<HostPage> {
         onClearHistory: () => setState(_txHistory.clear),
       );
       final rx = RxPanel(
+        pageVisible: _pageIndex == 0,
         ports: _ports,
         selectedPort: _rxPort,
         connected: _rxOpen && !_testBusy && !_ber.requiresReconnect,
@@ -1192,10 +1676,13 @@ class _HostPageState extends State<HostPage> {
         logs: _rxLogs,
         onPortChanged: (v) => setState(() => _rxPort = v),
         onToggle: () => _toggle(false),
-        onSend: (v) => _send(false, v),
+        baud: _rxBaud,
+        onBaudChanged: (baud) => _changeBaud(false, baud),
+        onSend: (v) => v == 'READ' ? _readRxData() : _send(false, v),
+        onClearErrors: _canClearRxErrors ? _clearRxErrors : null,
         onClear: () => setState(_rxLogs.clear),
         deviceStatus: _rxDeviceStatus,
-        berRunning: _testBusy || _ber.requiresReconnect,
+        berRunning: _portBusy || _testBusy || _ber.requiresReconnect,
         records: _rxRecords,
         onClearRecords: () => setState(() {
           _rxRecords.clear();
@@ -1244,6 +1731,10 @@ class _HostPageState extends State<HostPage> {
     onRxPortChanged: (value) => setState(() => _rxPort = value),
     onToggleTx: () => _toggle(true),
     onToggleRx: () => _toggle(false),
+    txBaud: _txBaud,
+    rxBaud: _rxBaud,
+    onTxBaudChanged: (baud) => _changeBaud(true, baud),
+    onRxBaudChanged: (baud) => _changeBaud(false, baud),
     onShowBaseline: () => setState(() => _baselineView = true),
     onShowSignal: () => setState(() => _baselineView = false),
     onStartSignal: (amplitude) =>
@@ -1263,12 +1754,16 @@ class TxPanel extends StatefulWidget {
     super.key,
     required this.ports,
     required this.selectedPort,
+    this.baud = defaultSerialBaud,
+    this.onBaudChanged,
     required this.connected,
     required this.status,
     required this.logs,
     required this.onPortChanged,
     required this.onToggle,
     required this.onSend,
+    required this.onSynchronize,
+    required this.commandBusy,
     required this.onClear,
     required this.parsed,
     required this.lastResult,
@@ -1277,12 +1772,16 @@ class TxPanel extends StatefulWidget {
   });
   final List<String> ports;
   final String? selectedPort;
+  final int baud;
+  final ValueChanged<int?>? onBaudChanged;
   final bool connected;
   final String status;
   final List<CommandLog> logs;
   final ValueChanged<String?> onPortChanged;
   final VoidCallback onToggle;
   final Future<void> Function(String) onSend;
+  final Future<void> Function(String) onSynchronize;
+  final bool commandBusy;
   final VoidCallback onClear;
   final TxParsedStatus parsed;
   final String lastResult;
@@ -1357,6 +1856,8 @@ class _TxPanelState extends State<TxPanel> {
           status: widget.status,
           onPortChanged: widget.onPortChanged,
           onToggle: widget.onToggle,
+          baud: widget.baud,
+          onBaudChanged: widget.onBaudChanged,
         ),
         const SizedBox(height: 10),
         TxStatusCard(status: widget.parsed, lastResult: widget.lastResult),
@@ -1477,26 +1978,33 @@ class _TxPanelState extends State<TxPanel> {
           ),
         ),
         CommandRow(
-          label: '时间',
-          child: FilledButton.tonal(
-            onPressed: !widget.connected || _sendingTimeBase
-                ? null
-                : _setTimeAndSend,
-            child: Text(_sendingTimeBase ? '正在下发…' : '设置当前时间并下发 RX'),
+          label: '发送',
+          child: Row(
+            children: [
+              Expanded(
+                child: Tooltip(
+                  message: '设置当前时间并下发 RX',
+                  child: FilledButton.tonal(
+                    onPressed:
+                        widget.connected &&
+                            !widget.commandBusy &&
+                            !_sendingTimeBase
+                        ? _setTimeAndSend
+                        : null,
+                    child: Text(_sendingTimeBase ? '正在下发…' : '时间同步'),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed:
+                    widget.connected && !widget.commandBusy && !_sendingTimeBase
+                    ? () => widget.onSend('SEND')
+                    : null,
+                child: const Text('SEND'),
+              ),
+            ],
           ),
-        ),
-        Wrap(
-          spacing: 8,
-          children: [
-            FilledButton(
-              onPressed: () => widget.onSend('TIME_BASE'),
-              child: const Text('TIME_BASE'),
-            ),
-            FilledButton(
-              onPressed: () => widget.onSend('SEND'),
-              child: const Text('SEND'),
-            ),
-          ],
         ),
         const SizedBox(height: 8),
         Expanded(
@@ -1531,12 +2039,7 @@ class _TxPanelState extends State<TxPanel> {
       _mode = 'PACKET';
     });
     try {
-      // SET_TIME makes the next PACKET transmission a TIME_BASE frame.
-      await widget.onSend('SET_TIME ${formatNow()}');
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      await widget.onSend('MODE PACKET');
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      await widget.onSend('SEND');
+      await widget.onSynchronize(formatNow());
     } finally {
       if (mounted) {
         setState(() => _sendingTimeBase = false);
@@ -1628,6 +2131,18 @@ class TxHistoryList extends StatelessWidget {
                   itemCount: history.length,
                   itemBuilder: (_, i) {
                     final x = history[i];
+                    final payload = x.payload;
+                    final payloadText = switch (payload) {
+                      null => '（内容未确认）',
+                      '' => '（空 Payload）',
+                      _ =>
+                        payload
+                            .replaceAllMapped(
+                              RegExp(r'.{1,2}'),
+                              (m) => '${m.group(0)} ',
+                            )
+                            .trim(),
+                    };
                     return ListTile(
                       dense: true,
                       leading: Icon(
@@ -1635,13 +2150,13 @@ class TxHistoryList extends StatelessWidget {
                       ),
                       title: Text(
                         x.type == 'DATA'
-                            ? '${x.time.toString().substring(11, 19)}  DATA  ${x.payload.isEmpty ? '（空 Payload）' : x.payload.replaceAllMapped(RegExp(r'.{1,2}'), (m) => '${m.group(0)} ').trim()}'
-                            : '${x.time.toString().substring(11, 19)}  TIME_BASE',
+                            ? '${x.time.toString().substring(11, 19)}  DATA  $payloadText'
+                            : '${x.time.toString().substring(11, 19)}  ${x.type}',
                         style: const TextStyle(fontFamily: 'monospace'),
                       ),
                       subtitle: Text(
-                        x.type == 'DATA'
-                            ? '${x.payload.length ~/ 2} 字节 · ${x.result}'
+                        x.type == 'DATA' && payload != null
+                            ? '${payload.length ~/ 2} 字节 · ${x.result}'
                             : x.result,
                       ),
                     );
@@ -1656,28 +2171,36 @@ class TxHistoryList extends StatelessWidget {
 class RxPanel extends StatefulWidget {
   const RxPanel({
     super.key,
+    this.pageVisible = true,
     required this.ports,
     required this.selectedPort,
+    this.baud = defaultSerialBaud,
+    this.onBaudChanged,
     required this.connected,
     required this.status,
     required this.logs,
     required this.onPortChanged,
     required this.onToggle,
     required this.onSend,
+    required this.onClearErrors,
     required this.onClear,
     required this.deviceStatus,
     required this.berRunning,
     required this.records,
     required this.onClearRecords,
   });
+  final bool pageVisible;
   final List<String> ports;
   final String? selectedPort;
+  final int baud;
+  final ValueChanged<int?>? onBaudChanged;
   final bool connected;
   final String status;
   final List<CommandLog> logs;
   final ValueChanged<String?> onPortChanged;
   final VoidCallback onToggle;
   final Future<void> Function(String) onSend;
+  final VoidCallback? onClearErrors;
   final VoidCallback onClear;
   final RxDeviceStatus deviceStatus;
   final bool berRunning;
@@ -1693,6 +2216,17 @@ class _RxPanelState extends State<RxPanel> {
   bool _autoReading = false;
   bool _cycleBusy = false;
   int _pollIntervalMs = 500;
+
+  @override
+  void didUpdateWidget(covariant RxPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if ((oldWidget.pageVisible && !widget.pageVisible) ||
+        (oldWidget.connected && !widget.connected)) {
+      _autoReadTimer?.cancel();
+      _autoReadTimer = null;
+      _autoReading = false;
+    }
+  }
 
   @override
   void dispose() {
@@ -1741,6 +2275,8 @@ class _RxPanelState extends State<RxPanel> {
           status: widget.status,
           onPortChanged: widget.onPortChanged,
           onToggle: widget.onToggle,
+          baud: widget.baud,
+          onBaudChanged: widget.onBaudChanged,
         ),
         const SizedBox(height: 8),
         RxStatusCard(status: widget.deviceStatus),
@@ -1769,6 +2305,10 @@ class _RxPanelState extends State<RxPanel> {
                   ? () => widget.onSend('STATUS')
                   : null,
               child: const Text('刷新状态'),
+            ),
+            OutlinedButton(
+              onPressed: widget.onClearErrors,
+              child: const Text('清除错误'),
             ),
             DropdownButton<int>(
               value: _pollIntervalMs,
@@ -2024,6 +2564,10 @@ class SweepWorkspace extends StatefulWidget {
     required this.onRxPortChanged,
     required this.onToggleTx,
     required this.onToggleRx,
+    this.txBaud = defaultSerialBaud,
+    this.rxBaud = defaultSerialBaud,
+    this.onTxBaudChanged,
+    this.onRxBaudChanged,
     required this.onShowBaseline,
     required this.onShowSignal,
     required this.onStartSignal,
@@ -2053,6 +2597,10 @@ class SweepWorkspace extends StatefulWidget {
   final ValueChanged<String?> onRxPortChanged;
   final VoidCallback onToggleTx;
   final VoidCallback onToggleRx;
+  final int txBaud;
+  final int rxBaud;
+  final ValueChanged<int?>? onTxBaudChanged;
+  final ValueChanged<int?>? onRxBaudChanged;
   final VoidCallback onShowBaseline;
   final VoidCallback onShowSignal;
   final ValueChanged<int> onStartSignal;
@@ -2121,6 +2669,8 @@ class _SweepWorkspaceState extends State<SweepWorkspace> {
             status: widget.txStatus,
             onPortChanged: widget.onTxPortChanged,
             onToggle: widget.onToggleTx,
+            baud: widget.txBaud,
+            onBaudChanged: widget.onTxBaudChanged,
           ),
         ],
       );
@@ -2136,6 +2686,8 @@ class _SweepWorkspaceState extends State<SweepWorkspace> {
             status: widget.rxStatus,
             onPortChanged: widget.onRxPortChanged,
             onToggle: widget.onToggleRx,
+            baud: widget.rxBaud,
+            onBaudChanged: widget.onRxBaudChanged,
           ),
         ],
       );
@@ -2391,13 +2943,15 @@ class SweepChartPainter extends CustomPainter {
       _label(canvas, scale.formatLabel(db), Offset(4, y - 7));
     }
 
+    canvas.save();
+    canvas.clipRect(plot);
     final hasClipping = points.any((point) => point.isClipped);
     final path = Path();
     for (var index = 0; index < points.length; ++index) {
       final point = points[index];
       final db = SweepChartScale.relativeDb(values[index], maximum);
       final x = plot.left + ((point.frequencyHz - 1500) / 600) * plot.width;
-      final y = yForDb(db);
+      final y = yForDb(db.clamp(scale.minimumDb, scale.maximumDb));
       if (index == 0) {
         path.moveTo(x, y);
       } else {
@@ -2417,13 +2971,14 @@ class SweepChartPainter extends CustomPainter {
       final point = points[index];
       final db = SweepChartScale.relativeDb(values[index], maximum);
       final x = plot.left + ((point.frequencyHz - 1500) / 600) * plot.width;
-      final y = yForDb(db);
+      final y = yForDb(db.clamp(scale.minimumDb, scale.maximumDb));
       canvas.drawCircle(
         Offset(x, y),
         3,
         Paint()..color = point.isClipped ? Colors.red.shade700 : line.color,
       );
     }
+    canvas.restore();
   }
 
   void _label(Canvas canvas, String text, Offset offset) {
@@ -2511,6 +3066,8 @@ class ConnectionCard extends StatelessWidget {
     super.key,
     required this.ports,
     required this.selectedPort,
+    this.baud = defaultSerialBaud,
+    this.onBaudChanged,
     required this.connected,
     required this.status,
     required this.onPortChanged,
@@ -2518,6 +3075,8 @@ class ConnectionCard extends StatelessWidget {
   });
   final List<String> ports;
   final String? selectedPort;
+  final int baud;
+  final ValueChanged<int?>? onBaudChanged;
   final bool connected;
   final String status;
   final ValueChanged<String?> onPortChanged;
@@ -2552,9 +3111,15 @@ class ConnectionCard extends StatelessWidget {
           );
           final controls = Column(
             children: [
-              Text(
-                '115200-8-N-1',
+              DropdownButton<int>(
+                value: baud,
+                isDense: true,
                 style: Theme.of(context).textTheme.labelSmall,
+                items: [
+                  for (final rate in supportedSerialBauds)
+                    DropdownMenuItem(value: rate, child: Text('$rate bps')),
+                ],
+                onChanged: onBaudChanged,
               ),
               FilledButton(
                 onPressed: selectedPort == null ? null : onToggle,

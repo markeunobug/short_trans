@@ -8,13 +8,14 @@
 // sine amplitude near 65--80 ADC units to the provisional 400/600 thresholds (A=80 gives 616).
 module ook_iq_correlator (
     input wire clk, input wire reset_n,
+    input wire soft_clear,
     input wire sample_valid, input wire signed [19:0] sample_data,
     output reg metric_valid, output reg [31:0] energy, output reg energy_ready
 );
     localparam integer WINDOW = 80;
     localparam integer STEP = 48;
-    reg signed [27:0] i_history [0:WINDOW-1];
-    reg signed [27:0] q_history [0:WINDOW-1];
+    reg [55:0] history [0:WINDOW-1];
+    reg [55:0] history_read;
     reg [6:0] wr_ptr;
     reg [6:0] phase;
     reg [6:0] fill_count;
@@ -23,8 +24,21 @@ module ook_iq_correlator (
     reg signed [7:0] coeff_i, coeff_q;
     wire signed [27:0] prod_i = sample_data * coeff_i;
     wire signed [27:0] prod_q = sample_data * coeff_q;
-    wire signed [36:0] i_next_w = {i_acc[35], i_acc} + {{9{prod_i[27]}}, prod_i} - {{9{i_history[wr_ptr][27]}}, i_history[wr_ptr]};
-    wire signed [36:0] q_next_w = {q_acc[35], q_acc} + {{9{prod_q[27]}}, prod_q} - {{9{q_history[wr_ptr][27]}}, q_history[wr_ptr]};
+    wire [6:0] next_ptr = (wr_ptr == WINDOW-1) ? 7'd0 : wr_ptr + 1'b1;
+    wire write_history = reset_n && !soft_clear && sample_valid;
+    wire signed [27:0] old_i = (fill_count == WINDOW) ? history_read[55:28] : 28'd0;
+    wire signed [27:0] old_q = (fill_count == WINDOW) ? history_read[27:0] : 28'd0;
+    wire signed [36:0] i_next_w = {i_acc[35], i_acc} + {{9{prod_i[27]}}, prod_i} - {{9{old_i[27]}}, old_i};
+    wire signed [36:0] q_next_w = {q_acc[35], q_acc} + {{9{prod_q[27]}}, prod_q} - {{9{old_q[27]}}, old_q};
+
+    // Fill count masks old data until the whole window has been overwritten.
+    // Prefetch the next outgoing entry when accepting a sample, including
+    // on consecutive valid clocks. The ring can then use synchronous RAM.
+    always @(posedge clk) begin
+        history_read <= history[write_history ? next_ptr : wr_ptr];
+        if (write_history)
+            history[wr_ptr] <= {prod_i, prod_q};
+    end
     // Register each energy stage so the input multiply, sliding sum,
     // absolute value and square no longer share one 30 MHz timing path.
     // Metric values/cadence are unchanged; output latency is four clk cycles.
@@ -207,16 +221,22 @@ end endfunction
         coeff_i = lut_i(phase);
         coeff_q = lut_q(phase);
     end
-    integer k;
-    always @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
+    task clear_state;
+        begin
             wr_ptr <= 0; phase <= 0; fill_count <= 0; step_count <= 0;
             i_acc <= 0; q_acc <= 0; metric_valid <= 0; energy <= 0; energy_ready <= 0;
             metric_i <= 0; metric_q <= 0;
             i_abs <= 0; q_abs <= 0; i_sq <= 0; q_sq <= 0; e_sum <= 0;
             sum_valid <= 0; abs_valid <= 0; square_valid <= 0; energy_valid <= 0;
-            for (k=0;k<WINDOW;k=k+1) begin i_history[k] <= 0; q_history[k] <= 0; end
-        end else begin
+        end
+    endtask
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n)
+            clear_state();
+        else if (soft_clear)
+            clear_state();
+        else begin
             metric_valid <= energy_valid;
             sum_valid <= 1'b0;
             abs_valid <= sum_valid;
@@ -238,11 +258,9 @@ end endfunction
                 else energy <= e_sum[59:28];
             end
             if (sample_valid) begin
-                i_history[wr_ptr] <= prod_i;
-                q_history[wr_ptr] <= prod_q;
                 i_acc <= i_next_w[35:0];
                 q_acc <= q_next_w[35:0];
-                wr_ptr <= (wr_ptr == WINDOW-1) ? 0 : wr_ptr + 1'b1;
+                wr_ptr <= next_ptr;
                 phase <= (phase == WINDOW-1) ? 0 : phase + 1'b1;
                 if (fill_count < WINDOW) fill_count <= fill_count + 1'b1;
                 if ((fill_count >= WINDOW-1) && (step_count == STEP-1)) begin

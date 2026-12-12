@@ -117,9 +117,7 @@ module adc_snapshot_tb;
             errors = errors + 1;
         end
 
-        // A pending snapshot cannot be overwritten by another trigger or by
-        // continued live samples.
-        pulse_trigger();
+        // Continued live samples leave the frozen image intact.
         repeat (5) begin
             @(negedge clk_sys);
             sample_valid = 1'b1;
@@ -159,6 +157,23 @@ module adc_snapshot_tb;
             $display("ERROR: snapshot could not be retriggered after full read");
             errors = errors + 1;
         end
+
+        // A new trigger must take ownership even if the old image is unread.
+        for (sample_index = 0; sample_index < 1024; sample_index = sample_index + 1) begin
+            @(negedge clk_sys);
+            sample_data = 32'hbeef0000 + sample_index;
+            sample_valid = 1'b1;
+        end
+        @(negedge clk_sys);
+        sample_valid = 1'b0;
+        if (!snapshot_ready || samples_remaining != 11'd1024)
+            $fatal(1, "old image was not ready");
+        snapshot_trigger = 1'b1;
+        read_next = 1'b1;
+        @(posedge clk_sys);
+        #1;
+        if (!snapshot_busy || snapshot_ready || read_valid || samples_remaining != 0)
+            $fatal(1, "trigger did not replace unread snapshot");
 
         if (errors == 0)
             $display("PASS: 1024-point capture, freeze, sequential read and retrigger verified");

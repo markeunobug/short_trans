@@ -15,7 +15,7 @@ module ber_lock_budget_case #(parameter integer LIMIT=100)(output reg done=0);
     integer i,j,tick,scenario; reg [7:0] c8; reg [15:0] c16;
 
     fsk_symbol_sync #(.LOCK_TIMEOUT_SYMBOLS(LIMIT)) symbol_sync(
-        .clk(clk),.reset_n(reset_n),.metric_valid(metric),.hard_bit(hard),
+        .clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.metric_valid(metric),.hard_bit(hard),
         .total_energy(33'd2000),.confidence(confidence),.carrier_present(carrier),
         .preamble_confidence_threshold(8'd140),.carrier_active(),.sync_locked(locked),
         .preamble_detected(preamble),.lock_lost(lost),.search_timeout(timeout),

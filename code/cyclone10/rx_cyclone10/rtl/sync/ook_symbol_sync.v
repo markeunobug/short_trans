@@ -8,6 +8,7 @@
 // The 06B7 sync is then replayed at clk rate before the next body bit.
 module ook_symbol_sync (
     input wire clk, input wire reset_n,
+    input wire soft_clear,
     input wire metric_valid, input wire [31:0] energy,
     input wire [31:0] low_threshold, input wire [31:0] high_threshold,
     input wire parser_busy,
@@ -33,16 +34,26 @@ module ook_symbol_sync (
     reg [19:0] metric_gap_count;
     integer k;
     assign symbol_locked = (state != SEARCH);
-    always @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
+    task clear_state;
+        begin
             state<=SEARCH; metric_phase<=0; hard_bit<=0; bit_valid<=0; bit_value<=0;
             candidate_active<=0; preamble_detected<=0; lock_lost<=0; selected_phase<=0; replay_index<=0; collect_count<=0; collect_origin_phase<=0; run_start<=0; run_length<=0; best_run_start<=0; best_run_length<=0; valid_phase_mask<=0; receive_bits<=0; candidate_watchdog<=0; metric_gap_count<=0;
             for(k=0;k<10;k=k+1) begin history[k]<=0; history_count[k]<=0; end
-        end else begin
+        end
+    endtask
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n)
+            clear_state();
+        else if (soft_clear)
+            clear_state();
+        else begin
             bit_valid<=0; preamble_detected<=0; lock_lost<=0;
             // SYNC is injected in sixteen consecutive system clocks. This
             // finishes hundreds of microseconds before the next 10 ms symbol,
             // avoiding the 160 ms delay that would otherwise lose short-gap frames.
+            // The parser sees the final replay bit one system clock later.
+            if (state == RECEIVE) candidate_active <= 1'b0;
             if (state == REPLAY) begin
                 bit_valid <= 1'b1;
                 bit_value <= SYNC_WORD[15-replay_index];
@@ -133,7 +144,7 @@ module ook_symbol_sync (
                                     (collect_origin_phase + best_run_start + ((best_run_length - 1'b1) >> 1));
                             end
                             replay_index <= 0; receive_bits <= 0;
-                            candidate_active <= 1'b0; preamble_detected <= 1'b1;
+                            preamble_detected <= 1'b1;
                         end else collect_count <= collect_count + 1'b1;
                     end
                     REPLAY: begin

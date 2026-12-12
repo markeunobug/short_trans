@@ -8,6 +8,7 @@ module fsk_noise_tracker #(
 ) (
     input  wire                         clk,
     input  wire                         reset_n,
+    input  wire                         soft_clear,
     input  wire                         metric_valid,
     input  wire [ENERGY_WIDTH-1:0]      total_energy,
     input  wire                         noise_track_enable,
@@ -62,12 +63,20 @@ module fsk_noise_tracker #(
         {{(EWMA_SHIFT-1){1'b0}},
          downward_step_wide[ENERGY_WIDTH:EWMA_SHIFT]};
 
-    always @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
+    task clear_state;
+        begin
             noise_energy <= {ENERGY_WIDTH{1'b0}};
             noise_ready  <= 1'b0;
             noise_update <= 1'b0;
-        end else begin
+        end
+    endtask
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n)
+            clear_state();
+        else if (soft_clear)
+            clear_state();
+        else begin
             noise_update <= 1'b0;
             if (metric_valid &&
                 noise_track_enable &&

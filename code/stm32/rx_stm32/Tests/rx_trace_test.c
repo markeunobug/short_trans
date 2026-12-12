@@ -4,7 +4,7 @@
 #include <string.h>
 
 typedef struct {
-    uint8_t reg[128], capture[24640];
+    uint8_t reg[128], capture[49216];
     size_t seek, writes;
     int selected, fail;
     uint8_t arm_status;
@@ -71,7 +71,7 @@ int main(int argc,char **argv)
     decode(out,n,raw);assert(raw[10]==60 && raw[201]==251);
     const char *bad[]={"TRACE READ 2 0 1","TRACE READ 1 0 0","TRACE READ 1 0 193",
         "TRACE READ 1 447 2","TRACE READ 1 4294967295 1","TRACE READ 1 -1 1",
-        "TRACE ARM 0 128","TRACE ARM 128 1","TRACE ARM 1 512","TRACE ARM 1 2 extra"};
+        "TRACE ARM 0 128","TRACE ARM 256 1","TRACE ARM 1 512","TRACE ARM 1 2 extra"};
     for(k=0;k<sizeof bad/sizeof bad[0];k++) {
         assert(rx_trace_command(&dev,bad[k],out,sizeof out)>0);assert(memcmp(out,"ERR",3)==0);
     }
@@ -80,6 +80,9 @@ int main(int argc,char **argv)
     rx_trace_command(&dev,"TRACE ARM 1 0",out,sizeof out);assert(memcmp(out,"ERR",3)==0);
     rx_trace_command(&dev,"TRACE TRIGGER",out,sizeof out);assert(m.reg[0x33]==2);
     rx_trace_command(&dev,"TRACE STOP",out,sizeof out);assert(m.reg[0x37]==12);
+    rx_trace_command(&dev,"TRACE ARM 128 64",out,sizeof out);
+    assert(memcmp(out,"OK TRACE ACK",12)==0 && m.reg[0x34]==128 && m.reg[0x35]==64);
+    rx_trace_command(&dev,"TRACE STOP",out,sizeof out);
     m.arm_status=6;
     rx_trace_command(&dev,"TRACE ARM 16 0",out,sizeof out);assert(memcmp(out,"OK TRACE ACK",12)==0);
     m.reg[1]=0x12;size_t writes=m.writes;
@@ -88,9 +91,24 @@ int main(int argc,char **argv)
     m.reg[1]=0x14;m.fail=1;
     rx_trace_command(&dev,"TRACE STATUS",out,sizeof out);assert(memcmp(out,"ERR",3)==0);
     m.fail=0;
+    m.reg[0x32]=0xd2;m.reg[0x38]=0;m.reg[0x39]=4;
+    m.reg[0x3e]=255;m.reg[0x3f]=3;
+    n=rx_trace_command(&dev,"TRACE STATUS",out,sizeof out);
+    assert(n && strstr((char *)out,"count=1024 trigger=1023 depth=1024"));
+    n=rx_trace_command(&dev,"TRACE READ 1 49215 1",out,sizeof out);
+    k=decode(out,n,raw);
+    assert(k==13 && raw[6]==0x3f && raw[7]==0xc0 && raw[10]==0x3f);
+    rx_trace_command(&dev,"TRACE READ 1 49215 2",out,sizeof out);
+    assert(memcmp(out,"ERR TRACE RANGE_OR_ID",21)==0);
+    rx_trace_command(&dev,"TRACE ARM 1 1024",out,sizeof out);
+    assert(memcmp(out,"ERR TRACE ARG_OR_BUSY",21)==0);
+    rx_trace_command(&dev,"TRACE ARM 1 1023",out,sizeof out);
+    assert(memcmp(out,"OK TRACE ACK",12)==0 && m.reg[0x35]==255 && m.reg[0x36]==3);
     if(argc==3) {
         FILE *input=fopen(argv[1],"rb"); assert(input);
         size_t total=fread(m.capture,1,sizeof m.capture,input);fclose(input);assert(total==448);
+        m.reg[0x32]=0xd1;m.reg[0x38]=8;m.reg[0x39]=0;
+        m.reg[0x3e]=5;m.reg[0x3f]=0;
         m.reg[0x37]=6;
         FILE *output=fopen(argv[2],"wb"); assert(output);
         for(size_t offset=0;offset<total;) {

@@ -49,7 +49,7 @@ module ber_capture_tb;
     wire [7:0] remaining, ref_remaining;
     wire normal_read = fifo_count!=0 && remaining!=0;
     wire normal_pop = fifo_count!=0 && remaining==0;
-    rx_frame_fifo fifo (.clk(clk),.rst_n(reset_n),.frame_valid(fv),
+    rx_frame_fifo fifo (.clk(clk),.rst_n(reset_n),.ingress_abort(1'b0),.frame_valid(fv),
         .frame_version_type(vt),.frame_sequence(seq),.frame_payload_length(len),
         .frame_timestamp(stamp),.frame_timestamp_valid(tv),.frame_is_time_base(tb),
         .frame_payload_valid(pv),.frame_payload_data(pdata),.frame_payload_last(plast),
@@ -59,7 +59,7 @@ module ber_capture_tb;
         .head_version_type(),.head_sequence(),.head_length(),.head_timestamp(),
         .head_timestamp_valid(),.head_is_time_base(),.fifo_overflow_sticky(),
         .protocol_error_sticky(),.ingress_busy());
-    rx_frame_fifo reference_fifo (.clk(clk),.rst_n(reset_n),.frame_valid(rfv),
+    rx_frame_fifo reference_fifo (.clk(clk),.rst_n(reset_n),.ingress_abort(1'b0),.frame_valid(rfv),
         .frame_version_type(rvt),.frame_sequence(rseq),.frame_payload_length(rlen),
         .frame_timestamp(rstamp),.frame_timestamp_valid(rtv),.frame_is_time_base(rtb),
         .frame_payload_valid(rpv),.frame_payload_data(rpdata),.frame_payload_last(rplast),

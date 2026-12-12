@@ -26,6 +26,8 @@ typedef struct {
     unsigned deselect_count;
     unsigned adc_reinit_count;
     uint8_t bump_generation_once;
+    uint8_t lose_guard_reply;
+    uint32_t head_token;
 } mock_fpga_t;
 
 static void mock_update_dynamic_registers(mock_fpga_t *mock)
@@ -151,6 +153,8 @@ static void mock_ask_control_write(mock_fpga_t *mock, uint8_t value)
 
 static uint8_t mock_read_register(mock_fpga_t *mock, uint8_t address)
 {
+    if (address >= FPGA_RX_REG_HEAD_TOKEN && address < FPGA_RX_REG_HEAD_TOKEN + 4U)
+        return (uint8_t)(mock->head_token >> (8U * (address - FPGA_RX_REG_HEAD_TOKEN)));
     if (address == FPGA_RX_REG_RX_DATA) {
         if (mock->payload_offset < mock->payload_length) {
             return mock->payload[mock->payload_offset++];
@@ -196,7 +200,17 @@ static uint8_t mock_read_register(mock_fpga_t *mock, uint8_t address)
 
 static void mock_write_register(mock_fpga_t *mock, uint8_t address, uint8_t value)
 {
-    if (address == FPGA_RX_REG_CONTROL) {
+    if (address == FPGA_RX_REG_HEAD_GUARD) {
+        if (value == 0x80U) {
+            mock->registers[address] = 0xA5U;
+        } else if (mock->registers[address] == 0xA5U &&
+                   mock_u32_le(&mock->registers[FPGA_RX_REG_HEAD_TOKEN]) == mock->head_token &&
+                   mock->registers[FPGA_RX_REG_FRAME_COUNT] != 0U) {
+            mock_control_write(mock, value == 1U ? FPGA_RX_CONTROL_POP_FRAME
+                                                 : FPGA_RX_CONTROL_DROP_FRAME);
+            if (mock->registers[FPGA_RX_REG_FRAME_COUNT] == 0U) ++mock->head_token;
+        }
+    } else if (address == FPGA_RX_REG_CONTROL) {
         mock_control_write(mock, value);
     } else if (address == FPGA_RX_REG_FSK_CONFIG_CONTROL) {
         mock_fsk_control_write(mock, value);
@@ -248,6 +262,11 @@ static fpga_rx_spi_result_t mock_transfer(
     }
 
     mock_update_dynamic_registers(mock);
+    if (mock->lose_guard_reply && tx_data[0] == FPGA_RX_REG_HEAD_GUARD &&
+        length == 2U && tx_data[1] != 0x80U) {
+        mock->lose_guard_reply = 0U;
+        return FPGA_RX_SPI_IO_ERROR;
+    }
     return FPGA_RX_SPI_OK;
 }
 
@@ -571,6 +590,7 @@ int main(void)
     mock_load_time_metadata(&mock, 0x00U, 7U);
     mock_load_frame(&mock, 0x10U, 0x5BU, payload, (uint8_t)sizeof(payload));
     CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(metadata.timestamp_valid == 0U && metadata.timestamp_ms == 0ULL);
     CHECK(fpga_rx_spi_read_payload(&device, buffer, 1U, &bytes_read) ==
           FPGA_RX_SPI_OK);
     CHECK(fpga_rx_spi_drop_frame(&device) == FPGA_RX_SPI_OK);
@@ -611,6 +631,85 @@ int main(void)
     CHECK(fpga_rx_spi_read_status(&device, &status) == FPGA_RX_SPI_IO_ERROR);
     CHECK(mock.selected == 0U);
     CHECK(mock.select_count == mock.deselect_count - 1U);
+
+    mock_load_frame(&mock, 0x20U, 0x70U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, sizeof(buffer), &bytes_read) ==
+          FPGA_RX_SPI_OK);
+    mock.fail_next_transfer = 1U;
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_IO_ERROR);
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_EMPTY);
+
+    mock_load_frame(&mock, 0x20U, 0x71U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    mock.fail_next_transfer = 1U;
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, 1U, &bytes_read) ==
+          FPGA_RX_SPI_IO_ERROR);
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_EMPTY);
+
+    mock_load_frame(&mock, 0x20U, 0x72U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, sizeof(buffer), &bytes_read) ==
+          FPGA_RX_SPI_OK);
+    mock.fail_next_transfer = 1U;
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_IO_ERROR);
+    /* Hardware completed POP and a different head appeared before recovery. */
+    mock_load_frame(&mock, 0x20U, 0x73U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(metadata.sequence == 0x73U);
+    CHECK(fpga_rx_spi_drop_frame(&device) == FPGA_RX_SPI_OK);
+
+    mock_load_frame(&mock, 0x20U, 0x74U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, sizeof(buffer), &bytes_read) ==
+          FPGA_RX_SPI_OK);
+    mock.fail_next_transfer = 1U;
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_IO_ERROR);
+    /* Even the same descriptor cannot be popped while its new payload is unread. */
+    mock_load_frame(&mock, 0x20U, 0x74U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, sizeof(buffer), &bytes_read) ==
+          FPGA_RX_SPI_OK);
+    CHECK(bytes_read == sizeof(payload) && memcmp(buffer, payload, bytes_read) == 0);
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_OK);
+
+    mock.registers[FPGA_RX_REG_HEAD_GUARD] = 0xA4U;
+    mock_load_frame(&mock, 0x20U, 0x76U, payload, (uint8_t)sizeof(payload));
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_read_payload(&device, buffer, sizeof(buffer), &bytes_read) ==
+          FPGA_RX_SPI_OK);
+    mock.payload_offset = 0U;  /* Local and FPGA cursors disagree. */
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_PROTOCOL_ERROR);
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_EMPTY);
+
+    mock_load_frame(&mock, 0x21U, 0x75U, NULL, 0U);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    mock.lose_guard_reply = 1U;
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_IO_ERROR);
+    mock_load_frame(&mock, 0x21U, 0x75U, NULL, 0U);
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_OK);
+
+    /* A reset may reuse the token; the FPGA must still require a new session. */
+    mock_load_frame(&mock, 0x21U, 0x75U, NULL, 0U);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    mock.registers[FPGA_RX_REG_HEAD_GUARD] = 0xA4U;
+    CHECK(fpga_rx_spi_recover_frame(&device) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_begin_frame(&device, &metadata) == FPGA_RX_SPI_OK);
+    CHECK(fpga_rx_spi_pop_frame(&device) == FPGA_RX_SPI_OK);
+
+    const unsigned selects_before = mock.select_count;
+    CHECK(fpga_rx_spi_write_registers(&device, 0x7FU, payload, 2U) ==
+          FPGA_RX_SPI_INVALID_ARGUMENT);
+    CHECK(fpga_rx_spi_read_registers(&device, 0x3FU, buffer, 2U) ==
+          FPGA_RX_SPI_INVALID_ARGUMENT);
+    CHECK(mock.select_count == selects_before);
 
     (void)printf("PASS: register/status, OOK staging/commit/readback, coherent "
                  "generation, sweep diagnostics, segmented frame, POP/DROP, "

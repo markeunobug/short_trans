@@ -77,7 +77,7 @@ module integration_rx_chain_tb;
 
     fsk_demod_core demod (
         .clk                    (clk),
-        .reset_n                (reset_n),
+        .reset_n                (reset_n), .soft_clear(1'b0),
         .sample_valid           (sample_valid),
         .sample_data            (sample_data),
         .noise_track_enable     (1'b1),
@@ -104,7 +104,7 @@ module integration_rx_chain_tb;
     // The synchronizer's unit-test default is only 100 symbols.
     fsk_symbol_sync #(.LOCK_TIMEOUT_SYMBOLS(640)) symbol_sync (
         .clk                           (clk),
-        .reset_n                       (reset_n),
+        .reset_n                       (reset_n), .soft_clear(1'b0),
         .metric_valid                  (metric_valid),
         .hard_bit                      (hard_bit),
         .total_energy                  (total_energy),

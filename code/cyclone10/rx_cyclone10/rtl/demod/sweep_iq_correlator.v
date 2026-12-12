@@ -43,6 +43,9 @@ module sweep_iq_correlator #(
     localparam [1:0] STATE_WAIT    = 2'd3;
 
     reg [1:0] state;
+    reg [31:0] active_phase;
+    reg [15:0] active_settle, active_window;
+    reg [7:0] active_average;
     reg [31:0] phase_accumulator;
     wire [7:0] sine_phase = phase_accumulator[31:24];
     wire [7:0] cosine_phase = sine_phase + 8'd64;
@@ -188,6 +191,10 @@ module sweep_iq_correlator #(
             result_energy_max <= {ENERGY_WIDTH{1'b0}};
             result_clip_count <= 32'd0;
             result_window_count <= 8'd0;
+            active_phase <= phase_increment;
+            active_settle <= settle_samples;
+            active_window <= window_samples;
+            active_average <= average_count;
             done <= 1'b0;
             if ((phase_increment == 0) || (window_samples == 0) ||
                 (average_count == 0)) begin
@@ -222,9 +229,9 @@ module sweep_iq_correlator #(
             end
 
             if (sample_valid && busy) begin
-                phase_accumulator <= phase_accumulator + phase_increment;
+                phase_accumulator <= phase_accumulator + active_phase;
                 if (state == STATE_SETTLE) begin
-                    if (settle_count == (settle_samples - 1'b1)) begin
+                    if (settle_count == (active_settle - 1'b1)) begin
                         settle_count <= 16'd0;
                         state <= STATE_MEASURE;
                     end else begin
@@ -236,16 +243,16 @@ module sweep_iq_correlator #(
                     if (sample_clipped)
                         clip_count <= clip_count + 1'b1;
 
-                    if (window_sample_count == (window_samples - 1'b1)) begin
+                    if (window_sample_count == (active_window - 1'b1)) begin
                         metric_i <= scale_correlator(next_i);
                         metric_q <= scale_correlator(next_q);
                         metric_pending <= 1'b1;
-                        metric_last <= ((windows_started + 1'b1) >= average_count);
+                        metric_last <= ((windows_started + 1'b1) >= active_average);
                         windows_started <= windows_started + 1'b1;
                         window_sample_count <= 16'd0;
                         accumulator_i <= {ACCUMULATOR_WIDTH{1'b0}};
                         accumulator_q <= {ACCUMULATOR_WIDTH{1'b0}};
-                        if ((windows_started + 1'b1) >= average_count)
+                        if ((windows_started + 1'b1) >= active_average)
                             state <= STATE_WAIT;
                     end else begin
                         window_sample_count <= window_sample_count + 1'b1;

@@ -54,6 +54,33 @@ import 'package:short_trans_host/ber_data.dart';
 }
 
 void main() {
+  test(
+    'accepts FSK wait-idle evidence after GOOD and rejects invalid states',
+    () {
+      final (summary, pages) = evidenceFixture(8);
+      summary[9] = 4;
+      summary[10] = 4;
+      pages.add(Uint8List(64));
+      final first = ByteData.sublistView(pages.first);
+      final second = ByteData.sublistView(pages.last);
+      first.setUint32(36, 1 << 9, Endian.little);
+      pages.first[32 + 25] = 2;
+      second.setUint32(0, 101, Endian.little);
+      second.setUint32(4, 1 << 3, Endian.little);
+      pages.last[25] = 3;
+      second.setUint32(32, 200, Endian.little);
+      second.setUint32(36, 1 << 17, Endian.little);
+
+      final evidence = BerEvidence.parse(summary, pages, 8);
+      expect(evidence.events.map((e) => e['symbol_state']), [0, 2, 3, 0]);
+      expect(evidence.events[1]['events'], contains('GOOD'));
+      expect(evidence.events[2]['events'], contains('解除锁定'));
+
+      pages.last[25] = 4;
+      expect(() => BerEvidence.parse(summary, pages, 8), throwsFormatException);
+    },
+  );
+
   final rtlPath = Platform.environment['BER_RTL_FIXTURES'];
   test(
     'decodes actual ModelSim BO01 and event RAM through production Dart parser',

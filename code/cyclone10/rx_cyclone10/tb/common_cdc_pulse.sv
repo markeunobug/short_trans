@@ -3,6 +3,7 @@
 module common_cdc_pulse;
     reg src_clk;
     reg dst_clk;
+    reg dst_clock_enabled = 1'b1;
     reg src_rst_n;
     reg dst_rst_n;
     reg src_pulse;
@@ -19,7 +20,7 @@ module common_cdc_pulse;
     );
 
     always #3.5 src_clk = ~src_clk;
-    always #5.5 dst_clk = ~dst_clk;
+    always #5.5 if (dst_clock_enabled) dst_clk = ~dst_clk;
 
     always @(posedge dst_clk) begin
         if (dst_pulse) pulse_count = pulse_count + 1;
@@ -51,9 +52,18 @@ module common_cdc_pulse;
         send_source_pulse;
         #17;
         send_source_pulse;
-        #60;
+        #160;
 
         if (pulse_count !== 3) $fatal(1, "expected 3 destination pulses, got %0d", pulse_count);
+        @(negedge dst_clk);
+        dst_clock_enabled = 1'b0;
+        send_source_pulse;
+        send_source_pulse;
+        #100;
+        if (pulse_count !== 3) $fatal(1, "destination clock is stopped");
+        dst_clock_enabled = 1'b1;
+        #200;
+        if (pulse_count !== 5) $fatal(1, "pending clear requests lost");
         $display("common_cdc_pulse: PASS");
         $finish;
     end

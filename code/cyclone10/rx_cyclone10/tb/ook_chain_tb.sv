@@ -7,8 +7,8 @@ module ook_chain_tb;
  wire payload_valid,last,header_error,length_error,crc_error,timeout_error;
  reg signed [19:0] mem [0:71999]; integer i; integer errors=0; integer frame_count=0;
  always #5 clk=~clk;
- ook_iq_correlator demod(.clk(clk),.reset_n(reset_n),.sample_valid(sample_valid),.sample_data(sample_data),.metric_valid(metric_valid),.energy(energy),.energy_ready(energy_ready));
- ook_symbol_sync sync(.clk(clk),.reset_n(reset_n),.metric_valid(metric_valid),.energy(energy),.low_threshold(32'd400),.high_threshold(32'd600),.parser_busy(busy),.hard_bit(hard_bit),.bit_valid(bit_valid),.bit_value(bit_value),.symbol_locked(locked),.preamble_detected(preamble),.lock_lost(lock_lost),.selected_phase(phase));
+ ook_iq_correlator demod(.clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.sample_valid(sample_valid),.sample_data(sample_data),.metric_valid(metric_valid),.energy(energy),.energy_ready(energy_ready));
+ ook_symbol_sync sync(.clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.metric_valid(metric_valid),.energy(energy),.low_threshold(32'd400),.high_threshold(32'd600),.parser_busy(busy),.hard_bit(hard_bit),.bit_valid(bit_valid),.bit_value(bit_value),.symbol_locked(locked),.preamble_detected(preamble),.lock_lost(lock_lost),.selected_phase(phase));
  fsk_frame_rx parser(.clk(clk),.rst_n(reset_n),.bit_valid(bit_valid),.bit_value(bit_value),.lock_lost(lock_lost),.busy(busy),.sync_found(sync_found),.frame_valid(frame_valid),.good_frame(good_frame),.frame_version_type(vt),.frame_sequence(seq),.frame_payload_length(len),.frame_timestamp(ts),.frame_timestamp_valid(tsv),.frame_is_time_base(tb),.frame_payload_valid(payload_valid),.frame_payload_data(),.frame_payload_last(last),.header_error(header_error),.length_error(length_error),.crc_error(crc_error),.timeout_error(timeout_error));
  always @(posedge clk) begin if(frame_valid) frame_count=frame_count+1;  end
  initial begin

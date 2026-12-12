@@ -67,29 +67,36 @@ static fpga_rx_spi_result_t fpga_rx_spi_stm32_transfer(
         return FPGA_RX_SPI_INVALID_ARGUMENT;
     }
 
+    const uint32_t cr1 = context->instance->CR1;
+    const uint32_t cr2 = context->instance->CR2;
     for (index = 0U; index < length; ++index) {
         if (!fpga_rx_spi_stm32_wait_flag(SPI_SR_TXE, true, timeout_ms)) {
-            return FPGA_RX_SPI_IO_ERROR;
+            goto io_error;
         }
         *(__IO uint8_t *)&context->instance->DR = tx_data[index];
         if (!fpga_rx_spi_stm32_wait_flag(SPI_SR_RXNE, true, timeout_ms)) {
-            return FPGA_RX_SPI_IO_ERROR;
+            goto io_error;
         }
         rx_data[index] = *(__IO uint8_t *)&context->instance->DR;
     }
 
     if (!fpga_rx_spi_stm32_wait_flag(SPI_SR_TXE, true, timeout_ms) ||
         !fpga_rx_spi_stm32_wait_flag(SPI_SR_BSY, false, timeout_ms)) {
-        return FPGA_RX_SPI_IO_ERROR;
+        goto io_error;
     }
     if ((context->instance->SR & (SPI_SR_OVR | SPI_SR_MODF)) != 0U) {
-        volatile uint32_t clear = context->instance->DR;
-        clear = context->instance->SR;
-        (void)clear;
-        return FPGA_RX_SPI_IO_ERROR;
+        goto io_error;
     }
 
     return FPGA_RX_SPI_OK;
+
+io_error:
+    HAL_GPIO_WritePin(context->nss_port, context->nss_pin, GPIO_PIN_SET);
+    __HAL_RCC_SPI1_FORCE_RESET();
+    __HAL_RCC_SPI1_RELEASE_RESET();
+    context->instance->CR2 = cr2;
+    context->instance->CR1 = cr1 | SPI_CR1_SPE;
+    return FPGA_RX_SPI_IO_ERROR;
 }
 
 static void fpga_rx_spi_stm32_chip_select(void *opaque, bool selected)

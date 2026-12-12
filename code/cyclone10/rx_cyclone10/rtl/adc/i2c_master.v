@@ -205,6 +205,7 @@ module i2c_master #(
                                 phase <= 2'd0;
 
                                 if (nack || (sda_in !== 1'b0)) begin
+                                    nack <= 1'b1;
                                     state <= ST_STOP;
                                 end else begin
                                     case (ack_return)

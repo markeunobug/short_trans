@@ -32,6 +32,7 @@ class _BerViewState extends State<BerView> {
   final _wait = TextEditingController(text: '2');
   String? _error;
   bool _showAllEvidence = false;
+  bool _captureSyncFailures = false;
   BerController get c => widget.controller;
   @override
   void dispose() {
@@ -48,7 +49,8 @@ class _BerViewState extends State<BerView> {
           (a) =>
               a.stageDiagnosis != null &&
                   a.stageDiagnosis!['code'] != 'delivered' ||
-              a.evidenceError != null,
+              a.evidenceError != null ||
+              a.failureTraceError != null,
         )
         .toList();
     final visible = _showAllEvidence ? attempts : failed;
@@ -85,6 +87,10 @@ class _BerViewState extends State<BerView> {
                 ),
                 childrenPadding: const EdgeInsets.only(bottom: 12),
                 children: [
+                  if (a.failureTrace != null)
+                    SelectableText('已保存故障波形：${a.failureTrace}'),
+                  if (a.failureTraceError != null)
+                    SelectableText('故障波形未完整保存：${a.failureTraceError}'),
                   if (a.evidence != null) ...[
                     SelectableText(
                       a.evidence!.summary.entries
@@ -139,6 +145,7 @@ class _BerViewState extends State<BerView> {
         batch: number(_batch.text),
         amplitude: number(_amplitude.text),
         receiveWait: Duration(milliseconds: (wait * 1000).round()),
+        captureSyncFailures: _captureSyncFailures,
       );
       config.validate();
       setState(() => _error = null);
@@ -227,6 +234,16 @@ class _BerViewState extends State<BerView> {
           ],
         ),
         const SizedBox(height: 12),
+        CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('同步失败时自动保存波形'),
+          subtitle: const Text('需要支持此触发的 RX FPGA 和 RX MCU 固件'),
+          value: _captureSyncFailures,
+          onChanged: c.running
+              ? null
+              : (value) =>
+                    setState(() => _captureSyncFailures = value ?? false),
+        ),
         Wrap(
           spacing: 10,
           runSpacing: 8,
@@ -303,7 +320,7 @@ class _BerViewState extends State<BerView> {
                 Text(
                   c.operation == 'connection_check'
                       ? '本次为串口自检，不发送 TIME_BASE 或 DATA'
-                      : 'TIME_BASE发送：${{'not_started': '未开始', 'pending': '等待确认', 'complete': '已确认完成', 'unresolved': '未决，未确认发完'}[c.setupTx]}；RX确认：${c.setupRxConfirmed ? '是' : '否'}',
+                      : 'TIME_BASE发送：${{'not_started': '未开始', 'pending': '等待确认', 'complete': '已确认完成', 'reused': '复用已确认基准', 'unresolved': '未决，未确认发完'}[c.setupTx]}；RX确认：${c.setupRxConfirmed ? '是' : '否'}',
                 ),
                 Text('双串口自检：${c.connectionCheck}'),
                 if (c.failedPhase != null) Text('中止阶段：${c.failedPhase}'),

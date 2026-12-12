@@ -32,6 +32,21 @@ static fpga_rx_spi_result_t fpga_rx_spi_exchange(
     return result;
 }
 
+static bool stream_address(uint8_t address)
+{
+    return address == FPGA_RX_REG_RX_DATA || address == FPGA_RX_REG_SNAPSHOT_DATA ||
+           address == FPGA_RX_REG_TRACE_DATA || address == FPGA_RX_REG_BER_DATA;
+}
+
+static bool register_range_valid(uint8_t address, size_t length)
+{
+    if (address >= 0x80U || length > 0x80U - (size_t)address) return false;
+    for (size_t i = 0; i < length; ++i) {
+        if (stream_address((uint8_t)(address + i))) return false;
+    }
+    return true;
+}
+
 static fpga_rx_spi_result_t fpga_rx_spi_read_stream(
     fpga_rx_spi_t *device,
     uint8_t address,
@@ -79,6 +94,7 @@ static fpga_rx_spi_result_t fpga_rx_spi_write_control(
 static void fpga_rx_spi_close_frame(fpga_rx_spi_t *device)
 {
     device->frame_open = 0U;
+    device->frame_guarded = false;
     device->frame_length = 0U;
     device->frame_bytes_read = 0U;
 }
@@ -196,12 +212,10 @@ fpga_rx_spi_result_t fpga_rx_spi_read_registers(
         ((address & ~FPGA_RX_SPI_ADDRESS_MASK) != 0U)) {
         return FPGA_RX_SPI_INVALID_ARGUMENT;
     }
-    if ((address == FPGA_RX_REG_RX_DATA) ||
-        (address == FPGA_RX_REG_SNAPSHOT_DATA) ||
-        (address == FPGA_RX_REG_TRACE_DATA) ||
-        (address == FPGA_RX_REG_BER_DATA)) {
+    if (stream_address(address)) {
         return fpga_rx_spi_read_stream(device, address, data, length);
     }
+    if (!register_range_valid(address, length)) return FPGA_RX_SPI_INVALID_ARGUMENT;
 
     while (offset < length) {
         uint8_t tx_data[FPGA_RX_SPI_IO_CHUNK + 1U];
@@ -245,11 +259,7 @@ fpga_rx_spi_result_t fpga_rx_spi_write_registers(
     size_t offset = 0U;
 
     if ((device == NULL) || ((length != 0U) && (data == NULL)) ||
-        ((address & ~FPGA_RX_SPI_ADDRESS_MASK) != 0U) ||
-        (address == FPGA_RX_REG_RX_DATA) ||
-        (address == FPGA_RX_REG_SNAPSHOT_DATA) ||
-        (address == FPGA_RX_REG_TRACE_DATA) ||
-        (address == FPGA_RX_REG_BER_DATA)) {
+        !register_range_valid(address, length)) {
         return FPGA_RX_SPI_INVALID_ARGUMENT;
     }
 
@@ -757,6 +767,22 @@ fpga_rx_spi_result_t fpga_rx_spi_begin_frame(
         return FPGA_RX_SPI_BAD_STATE;
     }
 
+    uint8_t guard, token[4];
+    bool guarded = false;
+    result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_GUARD, &guard, 1U);
+    if (result != FPGA_RX_SPI_OK) return result;
+    if ((guard & 0xFEU) == 0xA4U) {
+        if (guard == 0xA4U) {
+            const uint8_t enable = 0x80U;
+            result = fpga_rx_spi_write_registers(device, FPGA_RX_REG_HEAD_GUARD, &enable, 1U);
+            if (result != FPGA_RX_SPI_OK) return result;
+        }
+        result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_TOKEN, token, sizeof(token));
+        if (result != FPGA_RX_SPI_OK) return result;
+        device->frame_token = fpga_rx_spi_unpack_u32_le(token);
+        guarded = true;
+    }
+
     result = fpga_rx_spi_read_registers(
         device, FPGA_RX_REG_FRAME_COUNT, head, sizeof(head));
     if (result != FPGA_RX_SPI_OK) {
@@ -778,8 +804,18 @@ fpga_rx_spi_result_t fpga_rx_spi_begin_frame(
         device, FPGA_RX_REG_HEAD_TIME_FLAGS, time_registers,
         sizeof(time_registers));
     if (result != FPGA_RX_SPI_OK) {
+        device->frame_guarded = false;
         return result;
     }
+    if (guarded) {
+        result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_TOKEN, token, sizeof(token));
+        if (result != FPGA_RX_SPI_OK) return result;
+        result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_GUARD, &guard, 1U);
+        if (result != FPGA_RX_SPI_OK) return result;
+        if (guard != 0xA5U || fpga_rx_spi_unpack_u32_le(token) != device->frame_token)
+            return FPGA_RX_SPI_PROTOCOL_ERROR;
+    }
+    device->frame_guarded = guarded;
     metadata->time_flags = time_registers[0];
     metadata->timestamp_valid = 0U;
     metadata->time_base_frame = (uint8_t)((time_registers[0] >> 1U) & 0x01U);
@@ -799,12 +835,16 @@ fpga_rx_spi_result_t fpga_rx_spi_begin_frame(
                (device->timestamp_valid != 0U)) {
         metadata->timestamp_valid = 1U;
     }
-    metadata->timestamp_ms = ((uint64_t)metadata->base_time_s * 1000ULL) +
-                             ((uint64_t)metadata->elapsed_10ms * 10ULL);
+    metadata->timestamp_ms = metadata->timestamp_valid
+        ? ((uint64_t)metadata->base_time_s * 1000ULL) +
+          ((uint64_t)metadata->elapsed_10ms * 10ULL)
+        : 0ULL;
 
     device->frame_open = 1U;
     device->frame_length = head[3];
     device->frame_bytes_read = 0U;
+    memcpy(device->frame_head, &head[1], 3U);
+    memcpy(device->frame_head + 3U, time_registers, sizeof(time_registers));
 
     return FPGA_RX_SPI_OK;
 }
@@ -849,6 +889,29 @@ fpga_rx_spi_result_t fpga_rx_spi_read_payload(
     return FPGA_RX_SPI_OK;
 }
 
+static fpga_rx_spi_result_t remove_frame(fpga_rx_spi_t *device, bool drop)
+{
+    if (!device->frame_guarded)
+        return fpga_rx_spi_write_control(device,
+            drop ? FPGA_RX_CONTROL_DROP_FRAME : FPGA_RX_CONTROL_POP_FRAME);
+
+    uint8_t token[4];
+    fpga_rx_spi_pack_u32_le(token, device->frame_token);
+    fpga_rx_spi_result_t result = fpga_rx_spi_write_registers(
+        device, FPGA_RX_REG_HEAD_TOKEN, token, sizeof(token));
+    if (result != FPGA_RX_SPI_OK) return result;
+    const uint8_t command = drop ? 2U : 1U;
+    result = fpga_rx_spi_write_registers(device, FPGA_RX_REG_HEAD_GUARD, &command, 1U);
+    if (result != FPGA_RX_SPI_OK) return result;
+    uint8_t guard;
+    result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_GUARD, &guard, 1U);
+    if (result != FPGA_RX_SPI_OK) return result;
+    result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_TOKEN, token, sizeof(token));
+    if (result != FPGA_RX_SPI_OK) return result;
+    return (guard == 0xA5U && fpga_rx_spi_unpack_u32_le(token) == device->frame_token + 1U)
+        ? FPGA_RX_SPI_OK : FPGA_RX_SPI_PROTOCOL_ERROR;
+}
+
 fpga_rx_spi_result_t fpga_rx_spi_pop_frame(fpga_rx_spi_t *device)
 {
     fpga_rx_spi_result_t result;
@@ -861,7 +924,7 @@ fpga_rx_spi_result_t fpga_rx_spi_pop_frame(fpga_rx_spi_t *device)
         return FPGA_RX_SPI_BAD_STATE;
     }
 
-    result = fpga_rx_spi_write_control(device, FPGA_RX_CONTROL_POP_FRAME);
+    result = remove_frame(device, false);
     if (result == FPGA_RX_SPI_OK) {
         fpga_rx_spi_close_frame(device);
     }
@@ -879,11 +942,61 @@ fpga_rx_spi_result_t fpga_rx_spi_drop_frame(fpga_rx_spi_t *device)
         return FPGA_RX_SPI_BAD_STATE;
     }
 
-    result = fpga_rx_spi_write_control(device, FPGA_RX_CONTROL_DROP_FRAME);
+    result = remove_frame(device, true);
     if (result == FPGA_RX_SPI_OK) {
         fpga_rx_spi_close_frame(device);
     }
     return result;
+}
+
+fpga_rx_spi_result_t fpga_rx_spi_recover_frame(fpga_rx_spi_t *device)
+{
+    uint8_t head[4];
+    uint8_t time_registers[5];
+    fpga_rx_spi_result_t result;
+
+    if (device == NULL) return FPGA_RX_SPI_INVALID_ARGUMENT;
+    if (device->frame_open == 0U) return FPGA_RX_SPI_OK;
+    if (device->frame_guarded) {
+        uint8_t guard, token[4];
+        result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_GUARD, &guard, 1U);
+        if (result != FPGA_RX_SPI_OK) return result;
+        if (guard != 0xA5U) {
+            device->timestamp_valid = 0U;
+            fpga_rx_spi_close_frame(device);
+            return FPGA_RX_SPI_OK;
+        }
+        result = fpga_rx_spi_read_registers(device, FPGA_RX_REG_HEAD_TOKEN, token, sizeof(token));
+        if (result != FPGA_RX_SPI_OK) return result;
+        if (fpga_rx_spi_unpack_u32_le(token) != device->frame_token) {
+            fpga_rx_spi_close_frame(device);
+            return FPGA_RX_SPI_OK;
+        }
+        // The guarded DROP discards this failed transaction even if the
+        // FPGA's payload cursor disagrees with the local byte count.
+        return fpga_rx_spi_drop_frame(device);
+    }
+
+    result = fpga_rx_spi_read_registers(
+        device, FPGA_RX_REG_FRAME_COUNT, head, sizeof(head));
+    if (result != FPGA_RX_SPI_OK) return result;
+    if (head[0] == 0U || memcmp(&head[1], device->frame_head, 3U) != 0) {
+        fpga_rx_spi_close_frame(device);
+        return FPGA_RX_SPI_OK;
+    }
+    result = fpga_rx_spi_read_registers(
+        device, FPGA_RX_REG_HEAD_TIME_FLAGS, time_registers, sizeof(time_registers));
+    if (result != FPGA_RX_SPI_OK) return result;
+    if (memcmp(time_registers, device->frame_head + 3U, sizeof(time_registers)) != 0) {
+        fpga_rx_spi_close_frame(device);
+        return FPGA_RX_SPI_OK;
+    }
+
+    /* A failed POP may already have reached the FPGA. An identical new
+     * nonempty head is protected by the FPGA's unread-byte check on POP.
+     * The existing register map cannot uniquely identify duplicate heads. */
+    return (device->frame_bytes_read == device->frame_length)
+        ? fpga_rx_spi_pop_frame(device) : fpga_rx_spi_drop_frame(device);
 }
 
 fpga_rx_spi_result_t fpga_rx_spi_clear_errors(fpga_rx_spi_t *device)

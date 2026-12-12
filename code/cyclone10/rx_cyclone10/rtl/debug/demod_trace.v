@@ -2,7 +2,7 @@
 `default_nettype none
 
 // Passive metric recorder. Frozen captures are seekable for block retries.
-module demod_trace #(parameter integer ADDR_BITS = 9) (
+module demod_trace #(parameter integer ADDR_BITS = 10) (
     input wire clk, reset_n, sample_valid, metric_valid,
     input wire [31:0] energy0, energy1,
     input wire [32:0] noise, threshold,
@@ -52,7 +52,8 @@ module demod_trace #(parameter integer ADDR_BITS = 9) (
                (active_mask[3] && event_flags[6]) ||
                (active_mask[4] && event_flags[9]) ||
                (active_mask[5] && event_flags[8]) ||
-               (active_mask[6] && event_flags[7]);
+               (active_mask[6] && event_flags[7]) ||
+               (active_mask[7] && event_flags[19]);
     wire [7:0] status = {4'd0, invalid, ready, triggered, armed};
     wire [31:0] combined_events = events | event_flags;
     wire [7:0] combined_bits = (bit_valid && bit_count != 8'hff) ? bit_count + 1'b1 : bit_count;
@@ -95,7 +96,8 @@ module demod_trace #(parameter integer ADDR_BITS = 9) (
         header[367:352] = 16'd1800;
         header[383:368] = (captured_config[7:0] == 2) ? 16'd80 : 16'd480;
         case (bus_address)
-            7'h32: bus_read_data = 8'hD1;
+            // D2 advertises the 1024-record recorder with the same DTR1 layout.
+            7'h32: bus_read_data = (ADDR_BITS == 10) ? 8'hD2 : 8'hD1;
             7'h34: bus_read_data = trigger_mask;
             7'h35: bus_read_data = post_count[7:0];
             7'h36: bus_read_data = post_count[15:8];
@@ -143,8 +145,8 @@ module demod_trace #(parameter integer ADDR_BITS = 9) (
                 read_offset < 64 + count * 48) read_offset <= read_offset + 1'b1;
             if (control && bus_write_data[1] && armed) manual_pending <= 1;
             if (arm) begin
-                armed <= chain_available && post_count < DEPTH && trigger_mask != 0 && !trigger_mask[7];
-                invalid <= !chain_available || post_count >= DEPTH || trigger_mask == 0 || trigger_mask[7];
+                armed <= chain_available && post_count < DEPTH && trigger_mask != 0;
+                invalid <= !chain_available || post_count >= DEPTH || trigger_mask == 0;
                 triggered <= 0; ready <= 0; count <= 0; write_ptr <= 0; first_ptr <= 0;
                 capture_id <= capture_id + 1'b1; trigger_index <= 16'hffff;
                 captured_config <= config_data; active_mask <= trigger_mask; active_post <= post_count;

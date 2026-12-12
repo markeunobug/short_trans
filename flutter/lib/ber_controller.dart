@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'ber_data.dart';
 import 'ber_command_writer.dart';
+import 'trace_controller.dart';
 
 Duration Function() _berClock() {
   final watch = Stopwatch()..start();
@@ -92,9 +93,11 @@ class BerConfig {
     required this.batch,
     required this.amplitude,
     required this.receiveWait,
+    this.captureSyncFailures = false,
   });
   final int count, batch, amplitude;
   final Duration receiveWait;
+  final bool captureSyncFailures;
   void validate() {
     if (count < 1 ||
         count > 100000 ||
@@ -151,6 +154,7 @@ class BerController {
   String operation = 'trial';
   bool running = false, stopRequested = false;
   bool _finishPacketOnStop = false, _packetInFlight = false;
+  bool _failureTraceArmed = false;
   int? confirmedBase;
   bool cleanupFailed = false;
   final _poisoned = <bool>{};
@@ -213,6 +217,10 @@ class BerController {
     try {
       reply = await command(tx, cmd);
     } catch (e) {
+      if (!tx && cmd.startsWith('TRACE READ ') && e is FormatException) {
+        log('trace_block_error', {'command': cmd, 'error': '$e'});
+        rethrow;
+      }
       // Writes, disconnects and response timeouts can all leave a late ACK.
       // Invalidate BOTH channels before any new session, never retry SEND.
       _poisoned.addAll([true, false]);
@@ -484,8 +492,6 @@ class BerController {
   }
 
   Future<void> collectEvidence(BerAttempt attempt, int windowId) async {
-    final stop = await request(false, 'BER OBS STOP', cancellable: false);
-    if (stop != 'OK BER ACK') throw StateError('观察窗口冻结失败：$stop');
     final summary = (await binary(
       'BER OBS READ',
       'OBS READ',
@@ -537,6 +543,96 @@ class BerController {
       );
     }
     changed();
+  }
+
+  Future<void> armFailureTrace() async {
+    final line = await request(false, 'TRACE ARM 128 64');
+    if (line != 'OK TRACE ACK') {
+      throw StateError('同步失败自动抓波布防失败：$line。请检查 RX FPGA 和 RX MCU 固件。');
+    }
+    _failureTraceArmed = true;
+  }
+
+  Future<void> stopFailureTrace() async {
+    final line = await request(false, 'TRACE STOP', cancellable: false);
+    if (line != 'OK TRACE ACK') throw StateError('停止故障抓波失败：$line');
+    _failureTraceArmed = false;
+  }
+
+  Future<TraceStatus> failureTraceStatus() async => TraceStatus.parse(
+    await request(false, 'TRACE STATUS', cancellable: false),
+  );
+
+  Future<TraceStatus?> finishFailureTraceWindow(BerAttempt attempt) async {
+    if (ledger!.delivered.contains(attempt.sequence)) {
+      await stopFailureTrace();
+      return null;
+    }
+
+    var captureStatus = await failureTraceStatus();
+    final deadline = now() + const Duration(seconds: 1);
+    while (captureStatus.triggered &&
+        captureStatus.armed &&
+        !captureStatus.ready) {
+      if (now() >= deadline) throw StateError('故障抓波已触发，等待冻结超时');
+      await sleep(const Duration(milliseconds: 25));
+      captureStatus = await failureTraceStatus();
+    }
+    if (captureStatus.interrupted) throw StateError('故障抓波在接收窗口内中断');
+    if (!captureStatus.ready && !captureStatus.armed) {
+      throw StateError('故障抓波在接收窗口内未布防');
+    }
+    if (!captureStatus.triggered || !captureStatus.ready) {
+      await stopFailureTrace();
+      return null;
+    }
+    _failureTraceArmed = false;
+    return captureStatus;
+  }
+
+  Future<void> collectFailureTrace(
+    BerAttempt attempt,
+    int windowId,
+    TraceStatus captureStatus,
+  ) async {
+    update('第${attempt.sequence + 1}包：读取同步失败波形');
+    final capture = await readFrozenTrace(
+      captureStatus,
+      readStatus: failureTraceStatus,
+      readBlock: (id, offset, length) async {
+        final line = await request(
+          false,
+          'TRACE READ $id $offset $length',
+          cancellable: false,
+        );
+        final prefix = 'TRACE_BLOCK $id $offset ';
+        if (!line.startsWith(prefix)) throw StateError(line);
+        return base64Decode(line.substring(prefix.length));
+      },
+      canRetry: (e) => e is FormatException,
+    );
+    if (capture.interrupted ||
+        capture.mode != 1 ||
+        capture.header.getUint8(34) != 128 ||
+        capture.triggerIndex >= capture.records.length ||
+        !capture.records[capture.triggerIndex].flag(19)) {
+      throw const FormatException('抓波记录与同步失败触发不匹配');
+    }
+    final stem = 'sync_failure_seq_${attempt.sequence}_window_$windowId';
+    final path = _audit!.path;
+    await File('$path/$stem.dtr').writeAsBytes(capture.raw, flush: true);
+    attempt.failureTrace = '$stem.dtr';
+    await File('$path/$stem.csv').writeAsString(capture.toCsv(), flush: true);
+    log('sync_failure_trace', {
+      'sequence': attempt.sequence,
+      'window_id': windowId,
+      'capture_id': capture.id,
+      'records': capture.records.length,
+      'trigger_index': capture.triggerIndex,
+      'dtr': attempt.failureTrace,
+      'csv': '$stem.csv',
+    });
+    update('第${attempt.sequence + 1}包：已保存同步失败波形');
   }
 
   Future<void> inspect() async {
@@ -661,6 +757,7 @@ class BerController {
         'batch': config.batch,
         'amplitude': config.amplitude,
         'rx_wait_ms': config.receiveWait.inMilliseconds,
+        'capture_sync_failures': config.captureSyncFailures,
         if (scan != null)
           'scan': {
             'preparation_amplitude': scan.preparationAmplitude,
@@ -791,6 +888,10 @@ class BerController {
         try {
           phase = '开启逐包观察窗口';
           observerId = await armObserver(sequence);
+          if (config.captureSyncFailures) {
+            phase = '布防同步失败抓波';
+            await armFailureTrace();
+          }
           phase = '物理发送';
           update('包 ${sequence + 1}/${config.count}：等待TX发完');
           try {
@@ -820,8 +921,25 @@ class BerController {
           final originalPhase = phase;
           try {
             if (observerId != null && !requiresReconnect) {
+              TraceStatus? frozenTrace;
+              Object? traceError;
               try {
                 phase = '冻结并保存逐包证据';
+                final stop = await request(
+                  false,
+                  'BER OBS STOP',
+                  cancellable: false,
+                );
+                if (stop != 'OK BER ACK') throw StateError('观察窗口冻结失败：$stop');
+                if (_failureTraceArmed) {
+                  try {
+                    frozenTrace = await finishFailureTraceWindow(a);
+                  } catch (e) {
+                    traceError = e;
+                    a.failureTraceError = '$e';
+                  }
+                }
+                if (requiresReconnect) throw traceError!;
                 await collectEvidence(a, observerId);
               } catch (e) {
                 a.evidenceError = '$e';
@@ -830,6 +948,24 @@ class BerController {
                   'error': '$e',
                 });
                 if (primaryError == null) rethrow;
+              }
+              if (frozenTrace != null || traceError != null) {
+                try {
+                  phase = '保存同步失败波形';
+                  if (traceError != null) throw traceError;
+                  await collectFailureTrace(a, observerId, frozenTrace!);
+                } catch (e) {
+                  a.failureTraceError = '$e';
+                  log('sync_failure_trace_error', {
+                    'sequence': sequence,
+                    'window_id': observerId,
+                    'error': '$e',
+                  });
+                  if (primaryError == null &&
+                      (traceError != null || e is! FormatException)) {
+                    rethrow;
+                  }
+                }
               }
             } else if (observerId != null) {
               a.evidenceError = '串口响应未决，未继续发送诊断命令；窗口可能未完成';
@@ -879,6 +1015,20 @@ class BerController {
   Future<void> finish({bool inspectOnly = false}) async {
     try {
       if (!inspectOnly) {
+        if (_failureTraceArmed) {
+          try {
+            if (requiresReconnect) {
+              await emergencyStop(false, 'TRACE STOP');
+            } else {
+              await stopFailureTrace();
+            }
+          } catch (e) {
+            cleanupFailed = true;
+            log('cleanup_error', {'error': '$e'});
+          } finally {
+            _failureTraceArmed = false;
+          }
+        }
         for (final tx in [true, false]) {
           final cmd = tx ? 'STOP' : 'BER STOP';
           try {

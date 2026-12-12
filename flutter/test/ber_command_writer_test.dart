@@ -87,15 +87,17 @@ void main() {
     },
   );
 
-  test('RX emergency uses the same bounded erasure and one BER STOP', () async {
-    final uart = UartLineMock()..line.addAll(ascii.encode('BER RE'));
-    await writeBerCommand(
-      'BER STOP',
-      write: uart.write,
-      sleep: uart.sleep,
-      cancelPartialLine: true,
-    );
-    expect(uart.commands, ['BER STOP']);
+  test('RX emergency clears the partial line and sends one stop', () async {
+    for (final command in ['BER STOP', 'TRACE STOP']) {
+      final uart = UartLineMock()..line.addAll(ascii.encode('BER RE'));
+      await writeBerCommand(
+        command,
+        write: uart.write,
+        sleep: uart.sleep,
+        cancelPartialLine: true,
+      );
+      expect(uart.commands, [command]);
+    }
   });
 
   test(

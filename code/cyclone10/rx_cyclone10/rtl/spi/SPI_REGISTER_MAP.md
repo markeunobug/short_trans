@@ -73,6 +73,7 @@ feeds any signal back to normal demod/parser/FIFO/reset/control logic.
 | `0x0B` | `GOOD_COUNT_H` | R | Accepted frame counter bits 15:8 |
 | `0x0C` | `CRC_ERROR_L` | R | Decoder CRC error counter bits 7:0 |
 | `0x0D` | `CRC_ERROR_H` | R | Decoder CRC error counter bits 15:8 |
+| `0x0E` | `HEAD_GUARD` | R/W | Reads `0xA4` before session activation and `0xA5` after. Write `0x80` to activate, `1` for conditional POP, `2` for conditional DROP. |
 | `0x10` | `CONTROL` | W | One-shot controls below |
 | `0x11` | `SAMPLE_SHIFT` | R/W | Right shift in bits 4:0; reset value 12 |
 | `0x12` | `ENERGY_MARGIN` | R/W | Active noise multiplier in unsigned Q4.4; reset `0x20` = 2.0x |
@@ -84,6 +85,8 @@ feeds any signal back to normal demod/parser/FIFO/reset/control logic.
 | `0x18` | `HEAD_TIMESTAMP_B2` | R | Queue-head timestamp bits 23:16 |
 | `0x19` | `HEAD_TIMESTAMP_B1` | R | Queue-head timestamp bits 15:8 |
 | `0x1A` | `HEAD_TIMESTAMP_B0` | R | Queue-head timestamp bits 7:0 |
+| `0x1B` | `FSK_FRAME_MODE` | R/W | Applied version in low bits, pending in bit 7. Write 2 or 3 to request, 0 to cancel a pending request. |
+| `0x1C..0x1F` | `HEAD_TOKEN` | R/W | Read current queue-head generation and write the expected generation, little-endian. |
 | `0x20` | `LAST_SOFT_L` | R | Soft metric bits 7:0 |
 | `0x21` | `LAST_SOFT_H` | R | Soft metric bits 15:8 |
 | `0x22` | `LAST_ENERGY_0` | R | Compressed 1.7 kHz energy |
@@ -176,6 +179,11 @@ software should not assert `POP_FRAME` and `DROP_FRAME` together.
   entire new frame is drained and discarded; unread old frames are unchanged.
 - Reading `RX_DATA` advances only the queue-head Payload pointer. Reads may be
   split across transactions. Metadata remains fixed until POP or DROP.
+- Each successful POP or DROP advances the 32-bit head generation. Conditional
+  POP/DROP requires an active guard session and a matching generation. POP also
+  requires that all bytes have been read. Reset clears session activation.
+  On recovery, close a stale local frame before opening a new session. Legacy
+  firmware without the guard signature uses CONTROL POP/DROP.
 - Early POP, empty RX_DATA reads, malformed ingress length and empty DROP set
   the protocol error flag.
 
@@ -183,8 +191,11 @@ software should not assert `POP_FRAME` and `DROP_FRAME` together.
 
 `adc_snapshot` has a synchronous 32-bit read port. The register bank keeps a
 two-word prefetch queue so a continuous 1 MHz SPI burst never waits for RAM.
-Each sample is sent most-significant byte first. `SNAPSHOT_COUNT` includes both
-words still owned by `adc_snapshot` and words already prefetched by SPI logic.
+Each sample is sent most-significant byte first. `SNAPSHOT_COUNT` includes words
+owned by `adc_snapshot`, the word in flight, and the prefetched words. Starting
+a new snapshot discards unread data from the previous capture. For the FIFO
+level, good/CRC counters, last soft metric and snapshot count, read the low byte
+before the high byte to latch a coherent value. The 16-bit soft metric saturates.
 
 ## Sweep behavior
 

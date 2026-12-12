@@ -18,6 +18,7 @@ module fsk_iq_correlator #(
 ) (
     input  wire                                  clk,
     input  wire                                  reset_n,
+    input  wire                                  soft_clear,
     input  wire                                  sample_valid,
     input  wire signed [INPUT_WIDTH-1:0]         sample_data,
     input  wire        [CONFIDENCE_WIDTH-1:0]    confidence_threshold,
@@ -251,8 +252,8 @@ module fsk_iq_correlator #(
         (metric_total_energy != {(ENERGY_WIDTH+1){1'b0}}) &&
         (confidence_left_w >= confidence_right_w);
 
-    always @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
+    task clear_state;
+        begin
             phase_index        <= 9'd0;
             window_pointer     <= 9'd0;
             fill_count         <= 9'd0;
@@ -299,7 +300,15 @@ module fsk_iq_correlator #(
             confidence_ok      <= 1'b0;
             energy_f0          <= {ENERGY_WIDTH{1'b0}};
             energy_f1          <= {ENERGY_WIDTH{1'b0}};
-        end else begin
+        end
+    endtask
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n)
+            clear_state();
+        else if (soft_clear)
+            clear_state();
+        else begin
             metric_valid <= 1'b0;
             metric_scale_valid <= 1'b0;
             sample_pending <= sample_valid;

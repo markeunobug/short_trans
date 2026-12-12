@@ -7,6 +7,7 @@
 module spi_register_bank (
     input  wire        clk_sys,
     input  wire        rst_sys_n,
+    input  wire        frame_ingress_abort,
 
     input  wire [6:0]  bus_address,
     input  wire        bus_read_preload,
@@ -82,6 +83,8 @@ module spi_register_bank (
     output reg  [1:0]  rx_mode_active,
     output reg  [31:0] ask_low_active,
     output reg  [31:0] ask_high_active,
+    output reg         short_mode,
+    output reg         frame_mode_apply_pulse,
     output reg         config_apply_pulse
 );
 
@@ -102,6 +105,8 @@ module spi_register_bank (
     localparam [6:0] ADDR_GOOD_COUNT_H      = 7'h0B;
     localparam [6:0] ADDR_CRC_ERROR_L       = 7'h0C;
     localparam [6:0] ADDR_CRC_ERROR_H       = 7'h0D;
+    localparam [6:0] ADDR_HEAD_GUARD        = 7'h0E;
+    localparam [6:0] ADDR_HEAD_TOKEN_0      = 7'h1C;
     localparam [6:0] ADDR_CONTROL           = 7'h10;
     localparam [6:0] ADDR_SAMPLE_SHIFT      = 7'h11;
     localparam [6:0] ADDR_ENERGY_MARGIN     = 7'h12;
@@ -113,6 +118,7 @@ module spi_register_bank (
     localparam [6:0] ADDR_HEAD_TIMESTAMP_B2 = 7'h18;
     localparam [6:0] ADDR_HEAD_TIMESTAMP_B1 = 7'h19;
     localparam [6:0] ADDR_HEAD_TIMESTAMP_B0 = 7'h1A;
+    localparam [6:0] ADDR_FSK_FRAME_MODE    = 7'h1B;
     localparam [6:0] ADDR_LAST_SOFT_L       = 7'h20;
     localparam [6:0] ADDR_LAST_SOFT_H       = 7'h21;
     localparam [6:0] ADDR_LAST_ENERGY_0     = 7'h22;
@@ -205,6 +211,17 @@ module spi_register_bank (
     reg fifo_rx_data_pop;
     reg fifo_pop_frame;
     reg fifo_drop_frame;
+    reg head_guard_enabled;
+    reg [31:0] head_token, expected_head_token;
+
+    reg short_mode_pending, requested_short_mode;
+    wire write_frame_mode = bus_write_strobe && bus_address == ADDR_FSK_FRAME_MODE;
+
+    reg [8:0] fifo_level_latch;
+    reg [15:0] good_count_latch, crc_count_latch, soft_metric_latch;
+    reg [10:0] snapshot_count_latch;
+    wire snapshot_restart = bus_write_strobe && (bus_address == ADDR_CONTROL) &&
+                            bus_write_data[2] && !snapshot_busy;
 
     reg [31:0] snapshot_word0;
     reg [31:0] snapshot_word1;
@@ -245,7 +262,8 @@ module spi_register_bank (
                                (snapshot_byte_index == 2'd3);
     assign snapshot_queue_push = snapshot_read_valid && snapshot_read_pending;
     assign snapshot_total_count_wide = {1'b0, snapshot_samples_remaining} +
-                                       snapshot_word_count;
+                                       snapshot_word_count +
+                                       (snapshot_queue_push ? 12'd1 : 12'd0);
     assign snapshot_total_count = snapshot_total_count_wide[10:0];
     assign snapshot_stream_available = (snapshot_total_count != 0);
 
@@ -273,6 +291,7 @@ module spi_register_bank (
     };
 
     rx_frame_fifo u_rx_frame_fifo (
+        .ingress_abort          (frame_ingress_abort),
         .clk                    (clk_sys),
         .rst_n                  (rst_sys_n),
         .frame_valid            (frame_valid),
@@ -316,11 +335,12 @@ module spi_register_bank (
             ADDR_HEAD_SEQUENCE:     bus_read_data = fifo_head_sequence;
             ADDR_HEAD_LENGTH:       bus_read_data = fifo_head_length;
             ADDR_RX_LEVEL_L:        bus_read_data = fifo_payload_level[7:0];
-            ADDR_RX_LEVEL_H:        bus_read_data = {7'd0, fifo_payload_level[8]};
+            ADDR_RX_LEVEL_H:        bus_read_data = {7'd0, fifo_level_latch[8]};
             ADDR_GOOD_COUNT_L:      bus_read_data = fifo_good_frame_count[7:0];
-            ADDR_GOOD_COUNT_H:      bus_read_data = fifo_good_frame_count[15:8];
+            ADDR_GOOD_COUNT_H:      bus_read_data = good_count_latch[15:8];
             ADDR_CRC_ERROR_L:       bus_read_data = crc_error_count[7:0];
-            ADDR_CRC_ERROR_H:       bus_read_data = crc_error_count[15:8];
+            ADDR_CRC_ERROR_H:       bus_read_data = crc_count_latch[15:8];
+            ADDR_HEAD_GUARD:        bus_read_data = {7'h52, head_guard_enabled};
             ADDR_SAMPLE_SHIFT:      bus_read_data = {3'd0, sample_shift};
             ADDR_ENERGY_MARGIN:     bus_read_data = energy_margin;
             ADDR_CONF_THRESHOLD:    bus_read_data = confidence_threshold;
@@ -331,8 +351,13 @@ module spi_register_bank (
             ADDR_HEAD_TIMESTAMP_B2: bus_read_data = fifo_head_timestamp[23:16];
             ADDR_HEAD_TIMESTAMP_B1: bus_read_data = fifo_head_timestamp[15:8];
             ADDR_HEAD_TIMESTAMP_B0: bus_read_data = fifo_head_timestamp[7:0];
+            ADDR_FSK_FRAME_MODE:    bus_read_data = {short_mode_pending, 5'd0, 1'b1, short_mode};
+            7'h1C: bus_read_data = head_token[7:0];
+            7'h1D: bus_read_data = head_token[15:8];
+            7'h1E: bus_read_data = head_token[23:16];
+            7'h1F: bus_read_data = head_token[31:24];
             ADDR_LAST_SOFT_L:       bus_read_data = last_soft_metric[7:0];
-            ADDR_LAST_SOFT_H:       bus_read_data = last_soft_metric[15:8];
+            ADDR_LAST_SOFT_H:       bus_read_data = soft_metric_latch[15:8];
             ADDR_LAST_ENERGY_0:     bus_read_data = last_energy_f0;
             ADDR_LAST_ENERGY_1:     bus_read_data = last_energy_f1;
             ADDR_LAST_CONFIDENCE:   bus_read_data = last_confidence;
@@ -348,7 +373,7 @@ module spi_register_bank (
             ADDR_SWEEP_STATUS:      bus_read_data = {4'd0, sweep_error, sweep_done,
                                                      sweep_busy, sweep_active};
             ADDR_SNAPSHOT_COUNT_L:  bus_read_data = snapshot_total_count[7:0];
-            ADDR_SNAPSHOT_COUNT_H:  bus_read_data = {5'd0, snapshot_total_count[10:8]};
+            ADDR_SNAPSHOT_COUNT_H:  bus_read_data = {5'd0, snapshot_count_latch[10:8]};
             ADDR_RX_DATA:           bus_read_data = fifo_head_payload_data;
             ADDR_SNAPSHOT_DATA: begin
                 case (snapshot_byte_index)
@@ -462,6 +487,18 @@ module spi_register_bank (
             fsk_config_error <= 1'b0;
             fsk_config_generation <= 8'd0;
             energy_latch <= 32'd0;
+            short_mode <= 1'b0;
+            short_mode_pending <= 1'b0;
+            requested_short_mode <= 1'b0;
+            frame_mode_apply_pulse <= 1'b0;
+            head_guard_enabled <= 1'b0;
+            head_token <= 32'd0;
+            expected_head_token <= 32'd0;
+            fifo_level_latch <= 9'd0;
+            good_count_latch <= 16'd0;
+            crc_count_latch <= 16'd0;
+            soft_metric_latch <= 16'd0;
+            snapshot_count_latch <= 11'd0;
             config_apply_pulse <= 1'b0;
         end else begin
             clear_errors_pulse  <= 1'b0;
@@ -474,6 +511,28 @@ module spi_register_bank (
             fifo_drop_frame      <= 1'b0;
             snapshot_read_next   <= 1'b0;
             config_apply_pulse   <= 1'b0;
+            frame_mode_apply_pulse <= 1'b0;
+            if (fifo_frame_count != 0 &&
+                (fifo_drop_frame || (fifo_pop_frame && fifo_head_remaining == 0)))
+                head_token <= head_token + 1'b1;
+
+            if (bus_read_preload) begin
+                case (bus_address)
+                    ADDR_RX_LEVEL_L: fifo_level_latch <= fifo_payload_level;
+                    ADDR_GOOD_COUNT_L: good_count_latch <= fifo_good_frame_count;
+                    ADDR_CRC_ERROR_L: crc_count_latch <= crc_error_count;
+                    ADDR_LAST_SOFT_L: soft_metric_latch <= last_soft_metric;
+                    ADDR_SNAPSHOT_COUNT_L: snapshot_count_latch <= snapshot_total_count;
+                    default: begin end
+                endcase
+            end
+
+            if (short_mode_pending && !rx_busy && !sweep_active &&
+                !config_pending && !fsk_config_pending && !write_frame_mode) begin
+                short_mode <= requested_short_mode;
+                short_mode_pending <= 1'b0;
+                frame_mode_apply_pulse <= (rx_mode_active == 2'd1);
+            end
             if (bus_read_preload && bus_address == ADDR_ASK_ENERGY_0)
                 energy_latch <= ook_energy;
             if (config_pending && !rx_busy && !sweep_active) begin
@@ -498,7 +557,8 @@ module spi_register_bank (
             if (protocol_error)
                 external_protocol_sticky <= 1'b1;
 
-            if (!snapshot_read_pending && snapshot_ready &&
+            if (!snapshot_restart && !snapshot_start_pulse &&
+                !snapshot_read_pending && snapshot_ready &&
                 (snapshot_word_count < 2)) begin
                 snapshot_read_next    <= 1'b1;
                 snapshot_read_pending <= 1'b1;
@@ -543,6 +603,12 @@ module spi_register_bank (
                 end
             end
 
+            if (snapshot_restart) begin
+                snapshot_word_count <= 2'd0;
+                snapshot_read_pending <= 1'b0;
+                snapshot_byte_index <= 2'd0;
+            end
+
             if (bus_read_strobe && bus_address == ADDR_RX_DATA)
                 fifo_rx_data_pop <= 1'b1;
 
@@ -551,13 +617,34 @@ module spi_register_bank (
                     ADDR_CONTROL: begin
                         clear_errors_pulse  <= bus_write_data[0];
                         adc_reinit_pulse     <= bus_write_data[1];
-                        snapshot_start_pulse <= bus_write_data[2];
+                        snapshot_start_pulse <= snapshot_restart;
                         fifo_pop_frame       <= bus_write_data[3];
                         fifo_drop_frame      <= bus_write_data[4];
                         if (bus_write_data[0]) begin
                             snapshot_underflow_sticky <= 1'b0;
                             spi_error_sticky           <= 1'b0;
                             external_protocol_sticky   <= 1'b0;
+                        end
+                    end
+                    ADDR_HEAD_TOKEN_0: expected_head_token[7:0] <= bus_write_data;
+                    7'h1D: expected_head_token[15:8] <= bus_write_data;
+                    7'h1E: expected_head_token[23:16] <= bus_write_data;
+                    7'h1F: expected_head_token[31:24] <= bus_write_data;
+                    ADDR_HEAD_GUARD: begin
+                        if (bus_write_data == 8'h80)
+                            head_guard_enabled <= 1'b1;
+                        else if (head_guard_enabled && fifo_frame_count != 0 &&
+                                 head_token == expected_head_token) begin
+                            fifo_pop_frame <= (bus_write_data == 8'd1) && (fifo_head_remaining == 0);
+                            fifo_drop_frame <= (bus_write_data == 8'd2);
+                        end
+                    end
+                    ADDR_FSK_FRAME_MODE: begin
+                        if (bus_write_data == 8'd0)
+                            short_mode_pending <= 1'b0;
+                        else if (bus_write_data == 8'd2 || bus_write_data == 8'd3) begin
+                            requested_short_mode <= bus_write_data[0];
+                            short_mode_pending <= (short_mode != bus_write_data[0]);
                         end
                     end
                     ADDR_SAMPLE_SHIFT:

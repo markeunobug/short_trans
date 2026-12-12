@@ -22,7 +22,7 @@ module fsk_noise_tracker_tb;
 
     fsk_noise_tracker dut (
         .clk                    (clk),
-        .reset_n                (reset_n),
+        .reset_n                (reset_n), .soft_clear(1'b0),
         .metric_valid           (metric_valid),
         .total_energy           (total_energy),
         .noise_track_enable     (noise_track_enable),

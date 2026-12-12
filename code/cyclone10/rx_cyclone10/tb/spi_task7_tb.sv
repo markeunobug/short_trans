@@ -37,6 +37,7 @@ module spi_task7_tb;
     reg [7:0] last_confidence = 8'h53;
 
     reg frame_valid = 1'b0;
+    reg frame_ingress_abort = 1'b0;
     reg [7:0] frame_version_type = 8'd0;
     reg [7:0] frame_sequence = 8'd0;
     reg [7:0] frame_payload_length = 8'd0;
@@ -87,6 +88,7 @@ module spi_task7_tb;
     );
 
     spi_register_bank u_spi_register_bank (
+        .frame_ingress_abort(frame_ingress_abort),
         .clk_sys                    (clk_sys),
         .rst_sys_n                  (rst_sys_n),
         .bus_address               (bus_address),
@@ -457,9 +459,72 @@ module spi_task7_tb;
         check_byte(rx_byte, 8'h00, "all full frames dropped");
         spi_write_one(7'h10, 8'h01);
 
-        // Snapshot capture and complete continuous byte-stream read.
+        // Keep a committed frame while the chain resets in the middle of the next one.
+        inject_frame(8'h20, 8'h40, 1, 8'hA0);
+        @(negedge clk_sys);
+        frame_valid = 1'b1;
+        frame_sequence = 8'h41;
+        frame_payload_length = 8'd2;
+        @(negedge clk_sys);
+        frame_valid = 1'b0;
+        frame_payload_valid = 1'b1;
+        frame_payload_data = 8'hB0;
+        @(negedge clk_sys);
+        frame_payload_last = 1'b1;
+        frame_ingress_abort = 1'b1;
+        @(negedge clk_sys);
+        frame_payload_valid = 1'b0;
+        frame_payload_last = 1'b0;
+        frame_ingress_abort = 1'b0;
+        inject_frame(8'h20, 8'h42, 1, 8'hC0);
+        spi_read_one(7'h04, rx_byte);
+        check_byte(rx_byte, 8'h02, "only committed frames survive ingress abort");
+        spi_read_one(7'h08, rx_byte);
+        check_byte(rx_byte, 8'h02, "aborted payload bytes rolled back");
+        spi_read_one(7'h06, rx_byte);
+        check_byte(rx_byte, 8'h40, "older descriptor survives ingress abort");
+        spi_read_one(7'h40, rx_byte);
+        check_byte(rx_byte, 8'hA0, "older payload survives ingress abort");
+        spi_write_one(7'h10, 8'h08);
+        spi_read_one(7'h06, rx_byte);
+        check_byte(rx_byte, 8'h42, "next descriptor committed after ingress abort");
+        spi_read_one(7'h40, rx_byte);
+        check_byte(rx_byte, 8'hC0, "next payload is unmixed");
+        spi_write_one(7'h10, 8'h08);
+
+        inject_frame(8'h21, 8'h44, 0, 8'h00);
+        inject_frame(8'h21, 8'h44, 0, 8'h00);
+        spi_read_one(7'h0e, rx_byte);
+        check_byte(rx_byte, 8'hA4, "head guard disabled after reset");
+        spi_write_one(7'h0e, 8'h80);
+        for (index = 0; index < 4; index = index + 1) begin
+            spi_read_one(7'h1c + index[6:0], rx_byte);
+            spi_write_one(7'h1c + index[6:0], rx_byte);
+        end
+        spi_write_one(7'h0e, 8'h01);
+        spi_write_one(7'h0e, 8'h01);
+        spi_read_one(7'h04, rx_byte);
+        check_byte(rx_byte, 8'h01, "stale token cannot pop identical zero-byte frame");
+        spi_write_one(7'h10, 8'h10);
+
+        // Leave a partially read old image in the SPI prefetch queue.
         spi_write_one(7'h10, 8'h04);
         wait (snapshot_busy);
+        for (index = 0; index < 1024; index = index + 1) begin
+            @(negedge clk_sys);
+            sample_data = 32'hAB000000 + index;
+            sample_valid = 1'b1;
+        end
+        @(negedge clk_sys);
+        sample_valid = 1'b0;
+        wait (snapshot_ready);
+        spi_read_one(7'h41, rx_byte);
+        check_byte(rx_byte, 8'hAB, "old snapshot first byte");
+
+        // Restart without draining the old RAM or the prefetched words.
+        spi_write_one(7'h10, 8'h04);
+        if (!snapshot_busy || snapshot_ready)
+            $fatal(1, "CONTROL restart did not replace the unread snapshot");
         for (index = 0; index < 1024; index = index + 1) begin
             @(negedge clk_sys);
             sample_data = 32'h10000000 + index;

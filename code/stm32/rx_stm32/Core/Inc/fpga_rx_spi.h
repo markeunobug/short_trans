@@ -50,6 +50,9 @@ typedef struct {
     uint8_t frame_open;
     uint8_t frame_length;
     uint8_t frame_bytes_read;
+    uint8_t frame_head[8];
+    bool frame_guarded;
+    uint32_t frame_token;
     uint8_t timestamp_valid;
     uint32_t base_time_s;
 } fpga_rx_spi_t;
@@ -163,6 +166,7 @@ enum {
     FPGA_RX_REG_GOOD_COUNT_H = 0x0BU,
     FPGA_RX_REG_CRC_ERROR_L = 0x0CU,
     FPGA_RX_REG_CRC_ERROR_H = 0x0DU,
+    FPGA_RX_REG_HEAD_GUARD = 0x0EU,
     FPGA_RX_REG_CONTROL = 0x10U,
     FPGA_RX_REG_SAMPLE_SHIFT = 0x11U,
     FPGA_RX_REG_ENERGY_MARGIN = 0x12U,
@@ -174,6 +178,7 @@ enum {
     FPGA_RX_REG_HEAD_TIMESTAMP_B2 = 0x18U,
     FPGA_RX_REG_HEAD_TIMESTAMP_B1 = 0x19U,
     FPGA_RX_REG_HEAD_TIMESTAMP_B0 = 0x1AU,
+    FPGA_RX_REG_HEAD_TOKEN = 0x1CU,
     FPGA_RX_REG_LAST_SOFT_L = 0x20U,
     FPGA_RX_REG_LAST_SOFT_H = 0x21U,
     FPGA_RX_REG_LAST_ENERGY_0 = 0x22U,
@@ -355,6 +360,7 @@ fpga_rx_spi_result_t fpga_rx_spi_read_payload(
 
 fpga_rx_spi_result_t fpga_rx_spi_pop_frame(fpga_rx_spi_t *device);
 fpga_rx_spi_result_t fpga_rx_spi_drop_frame(fpga_rx_spi_t *device);
+fpga_rx_spi_result_t fpga_rx_spi_recover_frame(fpga_rx_spi_t *device);
 
 fpga_rx_spi_result_t fpga_rx_spi_clear_errors(fpga_rx_spi_t *device);
 fpga_rx_spi_result_t fpga_rx_spi_adc_reinitialize(fpga_rx_spi_t *device);

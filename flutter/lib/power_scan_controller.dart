@@ -175,7 +175,7 @@ class PowerPointResult {
         (l?.diagnostic['dropped'] ?? 0) > 0 ||
         (l?.diagnostic['protocol_errors'] ?? 0) > 0 ||
         ((l?.healthFinal['error_flags'] ?? 0) & 0xf6) != 0 ||
-        l?.rxFinal['overflow'] == '1' ||
+        (int.tryParse(l?.rxFinal['overflow'] ?? '') ?? 0) > 0 ||
         [
           'uart_err',
           'rx_restart',

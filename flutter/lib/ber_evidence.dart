@@ -110,7 +110,8 @@ class BerEvidence {
           mask == 0 ||
           mask >> 22 != 0 ||
           raw[at + 24] > 6 ||
-          raw[at + 25] > 2 ||
+          raw[at + 25] >
+              3 || // FSK state 3 waits for idle before reacquisition.
           raw[at + 26] > 64 ||
           raw[at + 27] > 1 ||
           words.getUint32(at + 12, Endian.little) > 1 ||

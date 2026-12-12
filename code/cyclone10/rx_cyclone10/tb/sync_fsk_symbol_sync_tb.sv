@@ -43,7 +43,7 @@ module sync_fsk_symbol_sync_tb;
         .TIMING_HYSTERESIS(8'd4)
     ) dut (
         .clk(clk),
-        .reset_n(reset_n),
+        .reset_n(reset_n), .soft_clear(1'b0),
         .metric_valid(metric_valid),
         .hard_bit(hard_bit),
         .total_energy(total_energy),

@@ -12,6 +12,7 @@ module rx_frame_fifo #(
 ) (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        ingress_abort,
 
     input  wire        frame_valid,
     input  wire [7:0]  frame_version_type,
@@ -111,19 +112,19 @@ module rx_frame_fifo #(
                              (head_remaining != 0) && !drop_event;
 
     assign final_length_ok = (ingress_count + 1'b1 == ingress_length);
-    assign rollback_event = frame_payload_valid && ingress_busy &&
-                            frame_payload_last && ingress_accept &&
-                            !final_length_ok;
+    assign rollback_event = ingress_busy && ingress_accept &&
+                            (ingress_abort || (frame_payload_valid &&
+                             frame_payload_last && !final_length_ok));
     assign ingress_write_event = frame_payload_valid && ingress_busy &&
                                  ingress_accept &&
                                  (ingress_count < ingress_length) &&
-                                 !rollback_event;
+                                 !ingress_abort && !rollback_event;
     assign commit_payload_event = frame_payload_valid && ingress_busy &&
                                   frame_payload_last && ingress_accept &&
-                                  final_length_ok;
+                                  final_length_ok && !ingress_abort;
     assign commit_zero_event = frame_valid && !ingress_busy &&
                                (frame_payload_length == 0) &&
-                               start_has_capacity;
+                               start_has_capacity && !ingress_abort;
     assign commit_event = commit_payload_event || commit_zero_event;
 
     assign payload_remove_count = drop_event ? {1'b0, head_remaining} :
@@ -213,7 +214,11 @@ module rx_frame_fifo #(
                              payload_remove_count -
                              (rollback_event ? {2'b00, ingress_count} : 9'd0);
 
-            if (frame_valid) begin
+            if (ingress_abort) begin
+                ingress_busy   <= 1'b0;
+                ingress_accept <= 1'b0;
+                ingress_count  <= 7'd0;
+            end else if (frame_valid) begin
                 if (ingress_busy) begin
                     protocol_error_sticky <= 1'b1;
                 end else if (frame_payload_length > 8'd64) begin
@@ -245,7 +250,7 @@ module rx_frame_fifo #(
                 end
             end
 
-            if (frame_payload_valid) begin
+            if (!ingress_abort && frame_payload_valid) begin
                 if (!ingress_busy) begin
                     protocol_error_sticky <= 1'b1;
                 end else if (frame_payload_last) begin

@@ -24,9 +24,11 @@
 #include "fpga_rx_spi.h"
 #include "fpga_rx_spi_stm32.h"
 #include "rs485_half_duplex.h"
+#include "../../../rs485_command_timing.h"
 #include "rx_command_text.h"
 #include "rx_trace.h"
 #include "rx_ber.h"
+#include "offline_rx.h"
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -56,6 +58,8 @@ static fpga_rx_spi_t fpga_rx;
 static fpga_rx_spi_stm32_t fpga_rx_bus;
 static fpga_rx_spi_frame_meta_t fpga_rx_last_frame;
 static uint8_t fpga_rx_payload[FPGA_RX_SPI_MAX_PAYLOAD];
+static uint32_t fpga_rx_record_id;
+static bool fpga_rx_record_valid;
 static volatile fpga_rx_spi_result_t fpga_rx_last_result = FPGA_RX_SPI_BAD_STATE;
 static volatile uint8_t fpga_rx_connected;
 static volatile uint8_t fpga_rx_firmware_version;
@@ -63,7 +67,10 @@ static volatile uint8_t fpga_rx_payload_length;
 static uint32_t fpga_rx_next_service_ms;
 static rs485_half_duplex_t rs485a;
 static uint8_t rs485a_irq_byte;
-static uint8_t rs485a_rx_ring[RS485A_RX_RING_SIZE];
+static volatile uint8_t rs485a_rx_ring[RS485A_RX_RING_SIZE];
+static volatile bool rs485a_rx_sync_lost;
+static bool rs485a_rx_corrupt;
+static uint8_t rs485a_erase_count;
 static volatile uint8_t rs485a_rx_head;
 static volatile uint8_t rs485a_rx_tail;
 static volatile uint32_t rs485a_uart_error_count;
@@ -73,6 +80,7 @@ static volatile uint32_t rs485a_ring_overflow_count;
 static char rs485a_line[RS485A_LINE_SIZE];
 static uint8_t rs485a_line_length;
 static uint8_t rs485a_line_overflow;
+static uint32_t rs485a_last_input_ms;
 static char rs485a_response[RS485A_RESPONSE_SIZE];
 /* USER CODE END PV */
 
@@ -86,6 +94,21 @@ static void MX_USART1_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void Rs485A_DiscardLine(void)
+{
+  rs485a_erase_count = 0U;
+  rs485a_rx_corrupt = false;
+  rs485a_line_length = 0U;
+  rs485a_line_overflow = 0U;
+}
+
+static void Rs485A_DiscardInput(void)
+{
+  rs485a_rx_tail = rs485a_rx_head;
+  rs485a_rx_sync_lost = false;
+  Rs485A_DiscardLine();
+}
+
 static void Rs485A_EnsureReceive(void)
 {
   if (huart1.RxState == HAL_UART_STATE_READY)
@@ -164,17 +187,31 @@ static uint32_t Sweep_PhaseIncrement(uint32_t frequency_hz)
                     48000ULL);
 }
 
+static bool sweep_active, sweep_measure_pending, sweep_abort_pending;
+static const char *sweep_error_reply;
+static uint32_t sweep_deadline, sweep_next_poll;
+static uint32_t sweep_sequence, sweep_frequency;
+
+static bool Rs485A_Receiving(void)
+{
+  if ((huart1.Instance->ISR & (USART_ISR_BUSY | USART_ISR_RXNE_RXFNE)) != 0U ||
+      rs485a_rx_head != rs485a_rx_tail) return true;
+
+  const uint32_t quiet_ms = HAL_GetTick() - rs485a_last_input_ms;
+  if (quiet_ms < rs485_reply_guard_ms(huart1.Init.BaudRate)) return true;
+
+  // Keep a recently received partial line intact without letting an abandoned
+  // line block an asynchronous reply indefinitely.
+  return (rs485a_line_length != 0U || rs485a_line_overflow ||
+          rs485a_rx_corrupt || rs485a_erase_count != 0U) &&
+         quiet_ms < 100U;
+}
+
 static void Rs485A_HandleSweepMeasure(const char *arguments)
 {
   uint32_t fields[5];
   fpga_rx_spi_sweep_config_t config;
-  fpga_rx_spi_sweep_result_t measurement;
   fpga_rx_spi_result_t result;
-  uint8_t status = 0U;
-  uint32_t started_ms;
-  uint32_t timeout_ms;
-  uint64_t mean_energy;
-  size_t used;
 
   if ((rx_command_parse_u32_fields(arguments, fields, 5U) == 0U) ||
       (fields[0] > 65535U) ||
@@ -187,6 +224,10 @@ static void Rs485A_HandleSweepMeasure(const char *arguments)
       ((fields[3] * 48U) > 65535U))
   {
     Rs485A_SendText("ERR SWEEP ARG\r\n");
+    return;
+  }
+  if (sweep_measure_pending || sweep_abort_pending || sweep_error_reply != NULL) {
+    Rs485A_SendText("ERR SWEEP BUSY\r\n");
     return;
   }
   if (fpga_rx_connected == 0U)
@@ -206,51 +247,75 @@ static void Rs485A_HandleSweepMeasure(const char *arguments)
     return;
   }
 
-  timeout_ms = fields[2] + (fields[3] * fields[4]) + 1000U;
-  started_ms = HAL_GetTick();
-  do
-  {
-    HAL_Delay(2U);
-    result = fpga_rx_spi_sweep_read_status(&fpga_rx, &status);
-    if (result != FPGA_RX_SPI_OK)
-    {
-      (void)fpga_rx_spi_sweep_abort(&fpga_rx);
-      Rs485A_SendText("ERR SWEEP SPI\r\n");
-      return;
-    }
-    if ((status & FPGA_RX_SWEEP_STATUS_ERROR) != 0U)
-    {
-      (void)fpga_rx_spi_sweep_abort(&fpga_rx);
-      Rs485A_SendText("ERR SWEEP FPGA\r\n");
-      return;
-    }
-  } while (((status & FPGA_RX_SWEEP_STATUS_DONE) == 0U) &&
-           ((HAL_GetTick() - started_ms) < timeout_ms));
+  sweep_sequence = fields[0];
+  sweep_frequency = fields[1];
+  sweep_next_poll = HAL_GetTick() + 2U;
+  sweep_deadline = HAL_GetTick() + fields[2] + fields[3] * fields[4] + 1000U;
+  sweep_active = true;
+  sweep_measure_pending = true;
+}
 
-  if ((status & FPGA_RX_SWEEP_STATUS_DONE) == 0U)
-  {
-    (void)fpga_rx_spi_sweep_abort(&fpga_rx);
-    Rs485A_SendText("ERR SWEEP TIMEOUT\r\n");
+static void Sweep_Fail(const char *error)
+{
+  sweep_measure_pending = false;
+  sweep_abort_pending = fpga_rx_spi_sweep_abort(&fpga_rx) != FPGA_RX_SPI_OK;
+  if (!sweep_abort_pending) sweep_active = false;
+  sweep_error_reply = error;
+}
+
+static void Sweep_Service(void)
+{
+  const uint32_t now = HAL_GetTick();
+  if ((!sweep_measure_pending && !sweep_abort_pending && sweep_error_reply == NULL) ||
+      (int32_t)(now - sweep_next_poll) < 0) return;
+  sweep_next_poll = now + 2U;
+  if (sweep_abort_pending) {
+    sweep_next_poll = now + 50U;
+    sweep_abort_pending = fpga_rx_spi_sweep_abort(&fpga_rx) != FPGA_RX_SPI_OK;
+    if (!sweep_abort_pending) sweep_active = false;
+  }
+  if (sweep_error_reply != NULL) {
+    if (!Rs485A_Receiving()) {
+      Rs485A_SendText(sweep_error_reply);
+      sweep_error_reply = NULL;
+    }
     return;
   }
-  result = fpga_rx_spi_sweep_read_result(&fpga_rx, &measurement);
-  if (result != FPGA_RX_SPI_OK)
-  {
-    Rs485A_SendText("ERR SWEEP RESULT\r\n");
+  if (!sweep_measure_pending) return;
+  uint8_t status;
+  if (fpga_rx_spi_sweep_read_status(&fpga_rx, &status) != FPGA_RX_SPI_OK) {
+    Sweep_Fail("ERR SWEEP SPI\r\n");
+    return;
+  }
+  if ((status & FPGA_RX_SWEEP_STATUS_ERROR) != 0U) {
+    Sweep_Fail("ERR SWEEP FPGA\r\n");
+    return;
+  }
+  if ((status & FPGA_RX_SWEEP_STATUS_DONE) == 0U) {
+    if ((int32_t)(now - sweep_deadline) >= 0) Sweep_Fail("ERR SWEEP TIMEOUT\r\n");
     return;
   }
 
+  if (Rs485A_Receiving()) return;
+  fpga_rx_spi_sweep_result_t measurement;
+  if (fpga_rx_spi_sweep_read_result(&fpga_rx, &measurement) != FPGA_RX_SPI_OK ||
+      measurement.window_count == 0U) {
+    Sweep_Fail("ERR SWEEP RESULT\r\n");
+    return;
+  }
+  uint64_t mean_energy;
+  size_t used;
   mean_energy = measurement.energy_sum / measurement.window_count;
   used = 0U;
   rs485a_response[0] = '\0';
   used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used,
                            "OK SWEEP RESULT seq=");
   used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used,
-                               fields[0]);
+                               sweep_sequence);
   used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used,
                            " freq=");
   used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used,
-                               fields[1]);
+                               sweep_frequency);
   used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used,
                            " n=");
   used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used,
@@ -273,6 +338,8 @@ static void Rs485A_HandleSweepMeasure(const char *arguments)
                                measurement.clip_count);
   (void)Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used,
                           "\r\n");
+  if (Rs485A_Receiving()) return;
+  sweep_measure_pending = false;
   Rs485A_SendText(rs485a_response);
 }
 
@@ -548,6 +615,18 @@ static void Rs485A_HandleLine(const char *line)
   size_t used;
   uint8_t index;
 
+  const bool allow_baud_change = !sweep_active && !sweep_abort_pending &&
+                                 sweep_error_reply == NULL;
+  if (rs485_half_duplex_handle_baud(&rs485a, line, &rs485a_irq_byte, allow_baud_change,
+                                     Rs485A_DiscardInput))
+  {
+    return;
+  }
+  if (offline_rx_command(&fpga_rx, line, rs485a_response, sizeof rs485a_response))
+  {
+    Rs485A_SendText(rs485a_response);
+    return;
+  }
   size_t ber_length = rx_ber_command(&fpga_rx, line,
       (uint8_t *)rs485a_response, sizeof rs485a_response);
   if (ber_length != 0U)
@@ -649,13 +728,19 @@ static void Rs485A_HandleLine(const char *line)
 
   if (strcmp(line, "SWEEP STOP") == 0)
   {
+    sweep_measure_pending = false;
+    sweep_error_reply = NULL;
     if ((fpga_rx_connected != 0U) &&
         (fpga_rx_spi_sweep_abort(&fpga_rx) == FPGA_RX_SPI_OK))
     {
+      sweep_active = false;
+      sweep_abort_pending = false;
       Rs485A_SendText("OK SWEEP STOP\r\n");
     }
     else
     {
+      sweep_abort_pending = true;
+      sweep_next_poll = HAL_GetTick() + 50U;
       Rs485A_SendText("ERR SWEEP STOP\r\n");
     }
     return;
@@ -754,7 +839,7 @@ static void Rs485A_HandleLine(const char *line)
     return;
   }
 
-  if (strcmp(line, "READ") == 0)
+  if (strcmp(line, "READ") == 0 || strcmp(line, "READ META") == 0)
   {
     memcpy(rs485a_response, "OK DATA ", 8U);
     used = 8U;
@@ -771,6 +856,18 @@ static void Rs485A_HandleLine(const char *line)
                              used, " timestamp_ms=");
     used = Rs485A_AppendUnsigned64(rs485a_response, sizeof(rs485a_response),
                                    used, fpga_rx_last_frame.timestamp_ms);
+    if (strcmp(line, "READ META") == 0) {
+      used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used, " valid=");
+      used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used, fpga_rx_record_valid);
+      used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used, " seq=");
+      used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used,
+                                   fpga_rx_last_frame.sequence);
+      used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used, " type=");
+      used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used,
+                                   fpga_rx_last_frame.frame_type);
+      used = Rs485A_AppendText(rs485a_response, sizeof(rs485a_response), used, " rx_id=");
+      used = rx_command_append_u32(rs485a_response, sizeof(rs485a_response), used, fpga_rx_record_id);
+    }
     rs485a_response[used++] = '\r';
     rs485a_response[used++] = '\n';
     rs485a_response[used] = '\0';
@@ -783,16 +880,39 @@ static void Rs485A_HandleLine(const char *line)
 
 static void Rs485A_ProcessByte(uint8_t byte)
 {
+  rs485a_last_input_ms = HAL_GetTick();
+  if (byte == 0x08U || byte == 0x7FU) {
+    if (++rs485a_erase_count == 160U) {
+      /* Emergency clear has erased more than a full retained input line. */
+      Rs485A_DiscardLine();
+      return;
+    }
+  } else {
+    rs485a_erase_count = 0U;
+  }
+  if (byte == 0U) {
+    rs485a_rx_corrupt = true;
+    rs485a_line_length = 0U;
+    return;
+  }
+  if (rs485a_rx_corrupt) {
+    if (byte == '\r' || byte == '\n') {
+      Rs485A_DiscardLine();
+      HAL_Delay(rs485_reply_guard_ms(huart1.Init.BaudRate));
+      Rs485A_SendText("ERR UART RX\r\n");
+    }
+    return;
+  }
   if ((byte == '\r') || (byte == '\n'))
   {
     if (rs485a_line_overflow != 0U)
     {
-      HAL_Delay(1U);
+      HAL_Delay(rs485_reply_guard_ms(huart1.Init.BaudRate));
       Rs485A_SendText("ERR LINE TOO LONG\r\n");
     }
     else if (rs485a_line_length != 0U)
     {
-      HAL_Delay(1U);
+      HAL_Delay(rs485_reply_guard_ms(huart1.Init.BaudRate));
       rs485a_line[rs485a_line_length] = '\0';
       Rs485A_HandleLine(rs485a_line);
     }
@@ -825,9 +945,18 @@ static void Rs485A_ProcessByte(uint8_t byte)
 
 static void Rs485A_Service(void)
 {
-  while (rs485a_rx_tail != rs485a_rx_head)
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  if (rs485a_rx_sync_lost) {
+    Rs485A_DiscardInput();
+    rs485a_rx_corrupt = true;
+  }
+  if (primask == 0U) __enable_irq();
+  while (!rs485a_rx_sync_lost && rs485a_rx_tail != rs485a_rx_head)
   {
+    __DMB();
     uint8_t byte = rs485a_rx_ring[rs485a_rx_tail];
+    __DMB();
     rs485a_rx_tail = (uint8_t)((rs485a_rx_tail + 1U) & RS485A_RX_RING_MASK);
     Rs485A_ProcessByte(byte);
   }
@@ -838,6 +967,7 @@ static void FpgaRx_Service(void)
 {
   fpga_rx_spi_frame_meta_t metadata;
   fpga_rx_spi_result_t result;
+  uint8_t payload[FPGA_RX_SPI_MAX_PAYLOAD];
   uint8_t firmware_version;
   size_t offset = 0U;
 
@@ -857,6 +987,10 @@ static void FpgaRx_Service(void)
   if (fpga_rx_connected == 0U)
   {
     result = fpga_rx_spi_probe(&fpga_rx, &firmware_version);
+    if (result == FPGA_RX_SPI_OK)
+    {
+      result = fpga_rx_spi_recover_frame(&fpga_rx);
+    }
     fpga_rx_last_result = result;
     fpga_rx_connected = (result == FPGA_RX_SPI_OK) ? 1U : 0U;
     if (result == FPGA_RX_SPI_OK)
@@ -889,12 +1023,11 @@ static void FpgaRx_Service(void)
       request = 16U;
     }
     result = fpga_rx_spi_read_payload(
-        &fpga_rx, &fpga_rx_payload[offset], request, &bytes_read);
+        &fpga_rx, &payload[offset], request, &bytes_read);
     if ((result != FPGA_RX_SPI_OK) || (bytes_read == 0U))
     {
       fpga_rx_spi_result_t read_result =
           (result != FPGA_RX_SPI_OK) ? result : FPGA_RX_SPI_PROTOCOL_ERROR;
-      (void)fpga_rx_spi_drop_frame(&fpga_rx);
       fpga_rx_last_result = read_result;
       fpga_rx_connected = 0U;
       return;
@@ -906,8 +1039,12 @@ static void FpgaRx_Service(void)
   fpga_rx_last_result = result;
   if (result == FPGA_RX_SPI_OK)
   {
+    memcpy(fpga_rx_payload, payload, metadata.payload_length);
     fpga_rx_last_frame = metadata;
+    ++fpga_rx_record_id;
+    fpga_rx_record_valid = true;
     fpga_rx_payload_length = metadata.payload_length;
+    offline_rx_frame(&metadata, fpga_rx_payload);
   }
   else
   {
@@ -946,6 +1083,7 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  offline_rx_init();
   if (rs485_half_duplex_init(&rs485a, &huart1,
                              RS485A_EN_GPIO_Port, RS485A_EN_Pin) != HAL_OK)
   {
@@ -978,6 +1116,8 @@ int main(void)
     Rs485A_EnsureReceive();
     Rs485A_Service();
     FpgaRx_Service();
+    offline_rx_service();
+    Sweep_Service();
 
     HAL_Delay(1U);
   }
@@ -1110,41 +1250,42 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+static void Rs485A_QueueByte(uint8_t byte)
+{
+  const uint8_t next = (uint8_t)((rs485a_rx_head + 1U) & RS485A_RX_RING_MASK);
+  if (next == rs485a_rx_tail) {
+    ++rs485a_ring_overflow_count;
+    rs485a_rx_sync_lost = true;
+    return;
+  }
+  rs485a_rx_ring[rs485a_rx_head] = byte;
+  __DMB();
+  rs485a_rx_head = next;
+}
+
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-  if (huart == &huart1)
-  {
-    uint8_t next = (uint8_t)((rs485a_rx_head + 1U) & RS485A_RX_RING_MASK);
-
-    if (next != rs485a_rx_tail)
-    {
-      rs485a_rx_ring[rs485a_rx_head] = rs485a_irq_byte;
-      rs485a_rx_head = next;
-    }
-    else
-    {
-      ++rs485a_ring_overflow_count;
-    }
-
-    if (HAL_UART_Receive_IT(&huart1, &rs485a_irq_byte, 1U) != HAL_OK)
-    {
+  if (huart == &huart1) {
+    const uint32_t error = huart->ErrorCode;
+    if (error != HAL_UART_ERROR_NONE) {
       ++rs485a_uart_error_count;
     }
+    Rs485A_QueueByte(error == HAL_UART_ERROR_NONE ? rs485a_irq_byte : 0U);
+    if (HAL_UART_Receive_IT(&huart1, &rs485a_irq_byte, 1U) != HAL_OK)
+      ++rs485a_uart_error_count;
   }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-  if (huart == &huart1)
-  {
-    ++rs485a_uart_error_count;
-    __HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF | UART_CLEAR_NEF |
-                                  UART_CLEAR_FEF | UART_CLEAR_PEF);
-
-    /* ORE aborts the HAL receive transaction.  FE/NE/PE are recoverable and
-     * may leave the current one-byte transaction active, so only re-arm when
-     * HAL has returned the receiver to READY.  The main-loop watchdog covers
-     * a failed re-arm without disturbing an active receive transaction. */
+  if (huart == &huart1) {
+    const uint32_t error = huart->ErrorCode;
+    if (error != HAL_UART_ERROR_NONE) {
+      ++rs485a_uart_error_count;
+      Rs485A_QueueByte(0U);
+    }
+    __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_NEF |
+                                 UART_CLEAR_FEF | UART_CLEAR_PEF);
     Rs485A_EnsureReceive();
   }
 }

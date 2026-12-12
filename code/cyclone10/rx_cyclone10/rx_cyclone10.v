@@ -325,11 +325,15 @@ module rx_cyclone10 (
     wire [1:0] rx_mode_active;
     wire [31:0] ask_low_active;
     wire [31:0] ask_high_active;
-    wire config_apply_pulse;
-    (* keep *) wire rst_fsk_n = rst_chain_n && !sweep_active &&
-                                (rx_mode_active == 2'd1) && !config_apply_pulse;
-    (* keep *) wire rst_ook_n = rst_chain_n && !sweep_active &&
-                                (rx_mode_active == 2'd2) && !config_apply_pulse;
+    wire config_apply_pulse, short_mode, frame_mode_apply_pulse;
+    wire fsk_apply_pulse = config_apply_pulse || frame_mode_apply_pulse;
+    // Only rst_chain_n reaches the asynchronous reset pins.
+    wire fsk_soft_clear = sweep_active || (rx_mode_active != 2'd1) ||
+                          fsk_apply_pulse;
+    wire ook_soft_clear = sweep_active || (rx_mode_active != 2'd2) ||
+                          config_apply_pulse;
+    // Retain the SignalTap probe name. This is a synchronous data qualifier.
+    (* keep *) wire rst_fsk_n = rst_chain_n && !fsk_soft_clear;
 
     wire [7:0] energy_margin;
     wire [15:0] noise_offset;
@@ -350,7 +354,7 @@ module rx_cyclone10 (
     (* keep *) wire fsk_carrier_active;
 
     fsk_demod_core u_demod (
-        .clk(clk_sys), .reset_n(rst_fsk_n), .sample_valid(demod_sample_valid),
+        .clk(clk_sys), .reset_n(rst_chain_n), .soft_clear(fsk_soft_clear), .sample_valid(demod_sample_valid),
         .sample_data(demod_sample_data), .noise_track_enable(!fsk_carrier_active),
         .carrier_active(fsk_carrier_active), .noise_multiplier_q4_4(energy_margin),
         .noise_offset(noise_offset), .confidence_threshold(confidence_threshold),
@@ -366,6 +370,7 @@ module rx_cyclone10 (
     wire [6:0] observer_payload_bytes;
     wire fsk_symbol_locked, fsk_preamble_detected, fsk_symbol_lock_lost;
     wire fsk_symbol_search_timeout, fsk_bit_valid, fsk_bit_value;
+    wire fsk_sync_search_timeout;
     wire [32:0] fsk_symbol_energy;
     wire [7:0] fsk_symbol_confidence;
     wire [3:0] fsk_selected_phase;
@@ -374,15 +379,17 @@ module rx_cyclone10 (
     // The default 100-symbol guard fits TIME_BASE (16+80) but truncates DATA.
     // V2 DATA64 needs 16 sync + 8*(4 header+3 time+64 payload+2 CRC)=600.
     // Keep a bounded 40-symbol margin; carrier-loss release is unchanged.
-    fsk_symbol_sync #(.LOCK_TIMEOUT_SYMBOLS(640)) u_symbol_sync (
+    fsk_symbol_sync #(.LOCK_TIMEOUT_SYMBOLS(640), .SHORT_SUPPORT(1)) u_symbol_sync (
+        .short_mode(short_mode),
         .debug_state(observer_symbol_state),
-        .clk(clk_sys), .reset_n(rst_fsk_n), .metric_valid(fsk_metric_valid),
+        .clk(clk_sys), .reset_n(rst_chain_n), .soft_clear(fsk_soft_clear), .metric_valid(fsk_metric_valid),
         .hard_bit(fsk_hard_bit), .total_energy(total_energy), .confidence(confidence),
         .carrier_present(energy_above_threshold), .preamble_confidence_threshold(confidence_threshold),
         .frame_sync_found(fsk_frame_sync_found), .frame_end(fsk_frame_end),
         .carrier_active(fsk_carrier_active), .sync_locked(fsk_symbol_locked),
         .preamble_detected(fsk_preamble_detected), .lock_lost(fsk_symbol_lock_lost),
         .search_timeout(fsk_symbol_search_timeout), .bit_valid(fsk_bit_valid),
+        .sync_search_timeout(fsk_sync_search_timeout),
         .bit_value(fsk_bit_value), .symbol_energy(fsk_symbol_energy),
         .symbol_confidence(fsk_symbol_confidence), .selected_phase(fsk_selected_phase),
         .timing_adjust(fsk_timing_adjust)
@@ -392,7 +399,7 @@ module rx_cyclone10 (
     (* keep *) wire [31:0] ook_energy;
     (* keep *) wire ook_energy_ready;
     ook_iq_correlator u_ook_correlator (
-        .clk(clk_sys), .reset_n(rst_ook_n), .sample_valid(demod_sample_valid),
+        .clk(clk_sys), .reset_n(rst_chain_n), .soft_clear(ook_soft_clear), .sample_valid(demod_sample_valid),
         .sample_data(demod_sample_data), .metric_valid(ook_metric_valid),
         .energy(ook_energy), .energy_ready(ook_energy_ready)
     );
@@ -403,7 +410,7 @@ module rx_cyclone10 (
     // FIFO contents survive a safe configuration apply and sweep suspension.
     wire parser_busy_for_ook;
     ook_symbol_sync u_ook_symbol_sync (
-        .clk(clk_sys), .reset_n(rst_ook_n), .metric_valid(ook_metric_valid),
+        .clk(clk_sys), .reset_n(rst_chain_n), .soft_clear(ook_soft_clear), .metric_valid(ook_metric_valid),
         .energy(ook_energy), .low_threshold(ask_low_active), .high_threshold(ask_high_active),
         .parser_busy(parser_busy_for_ook), .hard_bit(ook_hard_bit), .bit_valid(ook_bit_valid),
         .bit_value(ook_bit_value), .symbol_locked(ook_symbol_locked), .candidate_active(ook_candidate_active),
@@ -420,7 +427,8 @@ module rx_cyclone10 (
     (* keep *) wire preamble_detected = (rx_mode_active == 2'd2) ? ook_preamble_detected : fsk_preamble_detected;
     (* keep *) wire symbol_lock_lost = (rx_mode_active == 2'd2) ? ook_lock_lost : fsk_symbol_lock_lost;
     (* keep *) wire symbol_search_timeout = (rx_mode_active == 2'd2) ? 1'b0 : fsk_symbol_search_timeout;
-    (* keep *) wire bit_valid = !sweep_active && ((rx_mode_active == 2'd2) ? ook_bit_valid : fsk_bit_valid);
+    (* keep *) wire bit_valid = (rst_fsk_n && fsk_bit_valid) ||
+                                 (rst_chain_n && !ook_soft_clear && ook_bit_valid);
     (* keep *) wire bit_value = (rx_mode_active == 2'd2) ? ook_bit_value : fsk_bit_value;
     (* keep *) wire [32:0] symbol_energy = (rx_mode_active == 2'd2) ? {1'b0, ook_energy} : fsk_symbol_energy;
     (* keep *) wire [7:0] symbol_confidence = (rx_mode_active == 2'd2) ? 8'd0 : fsk_symbol_confidence;
@@ -435,8 +443,11 @@ module rx_cyclone10 (
     // analyzer write and trigger.
     (* noprune, preserve *) reg [50:0] signaltap_symbol_debug;
     (* noprune, preserve *) reg signaltap_symbol_valid;
-    always @(posedge clk_sys or negedge rst_fsk_n) begin
-        if (!rst_fsk_n) begin
+    always @(posedge clk_sys or negedge rst_chain_n) begin
+        if (!rst_chain_n) begin
+            signaltap_symbol_debug <= 51'd0;
+            signaltap_symbol_valid <= 1'b0;
+        end else if (fsk_soft_clear) begin
             signaltap_symbol_debug <= 51'd0;
             signaltap_symbol_valid <= 1'b0;
         end else begin
@@ -514,14 +525,15 @@ module rx_cyclone10 (
     // A safe config apply or sweep transition abandons only a partial parser
     // candidate/frame through lock_lost; fsk_frame_rx retains TIME_BASE and
     // the committed SPI FIFO because rst_chain_n remains asserted.
-    wire parser_lock_lost = symbol_lock_lost || config_apply_pulse ||
+    wire parser_lock_lost = symbol_lock_lost || fsk_apply_pulse ||
                             sweep_start_pulse || sweep_abort_pulse;
     assign fsk_frame_sync_found = (rx_mode_active == 2'd1) && sync_found;
     // Empty frames finish at CRC; non-empty frames finish with the last byte.
     assign fsk_frame_end = (rx_mode_active == 2'd1) &&
                            (header_error || length_error || crc_error || frame_timeout_error ||
                             frame_payload_last || (frame_valid && (frame_payload_length == 8'd0)));
-    fsk_frame_rx u_frame_rx (
+    fsk_frame_rx #(.SHORT_SUPPORT(1)) u_frame_rx (
+        .short_mode(short_mode && (rx_mode_active == 2'd1)),
         .debug_state(observer_parser_state), .debug_payload_bytes(observer_payload_bytes),
         .clk(clk_sys),
         .rst_n(rst_chain_n),
@@ -574,7 +586,9 @@ module rx_cyclone10 (
                 crc_error_count <= crc_error_count + 1'b1;
 
             if (metric_valid) begin
-                last_soft_metric <= soft_metric[15:0];
+                if (soft_metric > 33'sd32767) last_soft_metric <= 16'h7fff;
+                else if (soft_metric < -33'sd32768) last_soft_metric <= 16'h8000;
+                else last_soft_metric <= soft_metric[15:0];
                 last_energy_f0 <= compress_energy(energy_f0);
                 last_energy_f1 <= compress_energy(energy_f1);
                 last_confidence <= confidence;
@@ -608,7 +622,7 @@ module rx_cyclone10 (
         ((rx_mode_active == 2) ? (ook_energy >= ask_high_active) : energy_above_threshold),
         ((rx_mode_active == 2) ? ook_energy_ready : noise_ready), 10'd0,
         bit_value, 1'b0, symbol_locked, trace_carrier, hard_bit};
-    wire [31:0] trace_events = {17'd0,
+    wire [31:0] trace_events = {12'd0, fsk_sync_search_timeout, 4'd0,
         (demod_sample_valid && (adc_near_full_scale || sample_clipped_positive || sample_clipped_negative)),
         symbol_search_timeout, frame_timeout_error, length_error, header_error,
         crc_error, good_frame, sync_found, symbol_lock_lost, preamble_detected, 5'd0};
@@ -621,7 +635,7 @@ module rx_cyclone10 (
         .soft(trace_soft), .confidence((rx_mode_active == 2) ? 8'd0 : confidence),
         .state_flags(trace_state), .event_flags(trace_events), .bit_valid(bit_valid),
         .phase(selected_phase), .timing_adjust(timing_adjust), .config_data(trace_config),
-        .chain_available(rst_chain_n && !sweep_active && !config_apply_pulse),
+        .chain_available(rst_chain_n && !sweep_active && !fsk_apply_pulse),
         .bus_address(spi_bus_address), .bus_read_strobe(spi_bus_read_strobe),
         .bus_write_strobe(spi_bus_write_strobe), .bus_write_data(spi_bus_write_data),
         .bus_read_data(trace_read_data)
@@ -632,7 +646,7 @@ module rx_cyclone10 (
         .clk(clk_sys), .reset_n(rst_sys_n),
         .sample_valid(demod_sample_valid), .metric_valid(fsk_metric_valid),
         .bit_valid(fsk_bit_valid),
-        .chain_available(rst_chain_n && rx_mode_active == 2'd1 && !sweep_active && !config_apply_pulse),
+        .chain_available(rst_chain_n && rx_mode_active == 2'd1 && !sweep_active && !fsk_apply_pulse),
         .carrier(fsk_carrier_active), .locked(fsk_symbol_locked),
         .parser_busy(frame_parser_busy), .preamble(fsk_preamble_detected),
         .parser_state(observer_parser_state), .symbol_state(observer_symbol_state),
@@ -652,7 +666,7 @@ module rx_cyclone10 (
         .clk(clk_sys), .reset_n(rst_sys_n), .sample_valid(sample_fifo_rd_valid),
         .observer_read_data(observer_read_data), .observer_read_offset(observer_read_offset),
         .chain_available(rst_chain_n && rx_mode_active == 2'd1 && !sweep_active &&
-                         !config_apply_pulse),
+                         !fsk_apply_pulse),
         .sync_found(sync_found), .bit_valid(bit_valid), .bit_value(bit_value),
         .lock_lost(parser_lock_lost), .bus_address(spi_bus_address),
         .bus_read_strobe(spi_bus_read_strobe), .bus_write_strobe(spi_bus_write_strobe),
@@ -681,6 +695,7 @@ module rx_cyclone10 (
     wire protocol_error = header_error || length_error || crc_error ||
                           frame_timeout_error;
     spi_register_bank u_register_bank (
+        .frame_ingress_abort(!rst_chain_n),
         .clk_sys(clk_sys),
         .rst_sys_n(rst_sys_n),
         .bus_address(spi_bus_address),
@@ -750,7 +765,8 @@ module rx_cyclone10 (
         .rx_mode_active(rx_mode_active),
         .ask_low_active(ask_low_active),
         .ask_high_active(ask_high_active),
-        .config_apply_pulse(config_apply_pulse)
+        .short_mode(short_mode), .config_apply_pulse(config_apply_pulse),
+        .frame_mode_apply_pulse(frame_mode_apply_pulse)
     );
 
     // SPI3 is reserved for a later revision and must never drive the bus.

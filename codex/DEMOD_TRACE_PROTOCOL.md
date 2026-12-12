@@ -15,7 +15,8 @@ not modified. No hardware was programmed or measured during implementation.
 3. Select the desired modulation in the existing modulation/threshold page,
    then open the monitor-heart toolbar button (demodulation observation).
 4. For an initial test select manual trigger and 128 ms post-trigger, start
-   capture, allow at least 384 ms for history, then press the lightning icon.
+   capture, allow about 900 ms for full pre-trigger history with the 1024-record
+   recorder, then press the lightning icon.
    The host waits for freeze and automatically downloads the record.
 5. Inspect energy, active thresholds, soft decision, confidence (FSK), hard
    decisions, lock, physical symbol samples and frame events on one time axis.
@@ -34,10 +35,12 @@ starting a new capture; V1 holds one frozen capture at a time.
 
 ## Implemented limits
 
-- 512 records, one metric every 48 accepted ADC samples at nominal 48 kSPS.
-  This is approximately 512 ms of history (511 ms between first and last point).
-- 48 bytes per record; a 64-byte header precedes the records. Maximum 24640 bytes.
-- Configurable post-trigger count 0..511. UI presets: 0, 64, 128, 256, 511 ms.
+- 1024 records, one metric every 48 accepted ADC samples at nominal 48 kSPS.
+  This is approximately 1024 ms of history (1023 ms between first and last point).
+  Legacy firmware supports 512 records.
+- 48 bytes per record with a 64-byte header. Maximum 49216 bytes (legacy 24640).
+- Configurable post-trigger count 0 through depth minus one. UI presets are
+  0, 64, 128, 256, 511, and 1023 ms. The last preset requires the new recorder.
 - Pre-trigger storage wraps normally. The first trigger wins. Post-trigger
   capture freezes without waiting for ARM/SPI/RS485 and never stalls demodulation.
 - STOP, ADC-chain reset, sweep ownership or a change to captured configuration
@@ -87,7 +90,7 @@ All multi-byte values below are little-endian, including trace samples.
 
 | Address | Meaning |
 | --- | --- |
-| 0x32 R | Capability signature 0xD1 |
+| 0x32 R | Capability signature 0xD1 for 512 records, 0xD2 for 1024 |
 | 0x33 W | Control: bit0 ARM, bit1 manual TRIGGER, bit2 STOP; use separately |
 | 0x34 RW | Trigger mask (captured on ARM) |
 | 0x35..36 RW | Post-trigger record count (captured on ARM) |
@@ -101,11 +104,14 @@ All multi-byte values below are little-endian, including trace samples.
 The offset increments after each completed byte. Reading before ready or past
 the end returns zero. Frozen RAM/header remain unchanged until a new ARM/reset.
 RAM reads are synchronous and settle before the next byte at the supported
-approximately 1 MHz SPI SCK. ARM verifies firmware 0x13 or 0x14 and signature
-0xD1 before issuing commands; unknown layouts are rejected.
+approximately 1 MHz SPI SCK. ARM verifies firmware 0x13 or 0x14 and uses the
+capability signature to determine depth before issuing commands. Both depths use
+the same DTR1 and DTB1 formats. The 1024-record recorder requires updated RX ARM
+and host software.
 
 Trigger mask bits: 0 manual, 1 carrier rising, 2 lock rising, 3 lock-lost pulse,
-4 CRC-error pulse, 5 good-frame pulse, 6 sync-found pulse. Bit7 is reserved.
+4 CRC-error pulse, 5 good-frame pulse, 6 sync-found pulse, 7 FSK sync search
+timeout after symbol lock (mask 128). Bit 7 requires updated RX FPGA and RX MCU.
 Combinations are supported by the protocol; the UI chooses one trigger at a time.
 
 ## Capture header (64 bytes)
@@ -172,7 +178,8 @@ Flag bits: 0 hard bit, 1 carrier/tone-on, 2 symbol lock, 3 any bit-valid event,
 9 CRC error, 10 header error, 11 length error, 12 frame timeout,
 13 search timeout, 14 ADC-near-full-scale or processing clip event,
 15 noise-ready (OOK: energy-ready), 16 energy-above-threshold,
-17 multiple bits / sync replay, 18 FSK confidence-ok. Other bits are zero.
+17 multiple bits / sync replay, 18 FSK confidence-ok,
+19 FSK sync search timeout after symbol lock. Other bits are zero.
 
 ## RS485 transport
 
@@ -180,7 +187,7 @@ Commands are ASCII lines: TRACE ARM <mask> <post>, TRACE TRIGGER, TRACE STOP,
 TRACE STATUS, TRACE READ <capture_id> <offset> <length>. Length is 1..192 bytes.
 Control replies are OK TRACE ACK or ERR TRACE <reason>. Status is:
 
-    OK TRACE status=6 id=1 count=512 trigger=383 depth=512
+    OK TRACE status=6 id=1 count=1024 trigger=895 depth=1024
 
 Successful READ replies are binary, framed as zero + COBS(packet) + zero.
 The packet before COBS encoding is:
@@ -208,7 +215,7 @@ are labeled offline; simulation fixtures are not board measurements.
 - tools/test_demod_trace.ps1: wire-level SPI, ring wrap, all trigger types,
   pre/post history, retry/seek, early trigger, config/ADC/STOP interruption,
   33-bit data, sign extension and production FSK/OOK metric alignment.
-- Production-alignment simulation checks >1000 metrics per mode, 512-record
+- Production-alignment simulation checks >1000 metrics per mode, 1024-record
   timestamp continuity and the OOK 16-bit replay marker. Its stimulus is the
   existing OOK waveform; it is not an end-to-end 2FSK over-air validation.
 - tools/test_trace_host.ps1: native C SPI mock, bounds, firmware rejection,

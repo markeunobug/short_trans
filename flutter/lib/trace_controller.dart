@@ -4,10 +4,12 @@ import 'dart:typed_data';
 import 'trace_data.dart';
 
 class TraceStatus {
-  TraceStatus(this.flags, this.id, this.count);
-  final int flags, id, count;
+  TraceStatus(this.flags, this.id, this.count, this.depth);
+  final int flags, id, count, depth;
   bool get ready => flags & 4 != 0;
   bool get armed => flags & 1 != 0;
+  bool get triggered => flags & 2 != 0;
+  bool get interrupted => flags & 8 != 0;
   factory TraceStatus.parse(String line) {
     if (!line.startsWith('OK TRACE status=')) throw FormatException(line);
     final fields = <String, int>{};
@@ -15,17 +17,60 @@ class TraceStatus {
       fields[m[1]!] = int.parse(m[2]!);
     }
     final flags = fields['status'], id = fields['id'], count = fields['count'];
+    final depth = fields['depth'];
     if (flags == null ||
         id == null ||
         count == null ||
+        depth == null ||
         flags > 15 ||
         id > 65535 ||
-        count > 512 ||
-        fields['depth'] != 512) {
+        (depth != TraceCapture.legacyDepth && depth != TraceCapture.maxDepth) ||
+        count > depth) {
       throw const FormatException('Invalid TRACE status');
     }
-    return TraceStatus(flags, id, count);
+    return TraceStatus(flags, id, count, depth);
   }
+}
+
+Future<TraceCapture> readFrozenTrace(
+  TraceStatus status, {
+  required Future<Uint8List> Function(int, int, int) readBlock,
+  required Future<TraceStatus> Function() readStatus,
+  required bool Function(Object) canRetry,
+  void Function(double)? onProgress,
+}) async {
+  final total =
+      TraceCapture.headerBytes + status.count * TraceCapture.recordBytes;
+  final data = BytesBuilder(copy: false);
+  for (var offset = 0; offset < total;) {
+    final length = math.min(192, total - offset);
+    for (var attempt = 0; ; attempt++) {
+      try {
+        final bytes = await readBlock(status.id, offset, length);
+        if (bytes.length != length) {
+          throw const FormatException('Wrong block length');
+        }
+        data.add(bytes);
+        break;
+      } catch (e) {
+        if (attempt == 2 || !canRetry(e)) rethrow;
+      }
+    }
+    offset += length;
+    onProgress?.call(offset / total);
+  }
+  final finalStatus = await readStatus();
+  if (!finalStatus.ready ||
+      finalStatus.id != status.id ||
+      finalStatus.count != status.count ||
+      finalStatus.depth != status.depth) {
+    throw StateError('采集编号变化，已拒绝混合数据');
+  }
+  final parsed = TraceCapture.parse(data.takeBytes());
+  if (parsed.id != status.id || parsed.records.length != status.count) {
+    throw StateError('采集头与状态不匹配');
+  }
+  return parsed;
 }
 
 class TraceController {
@@ -85,36 +130,20 @@ class TraceController {
       }
       waiting = false;
       stopRequested = false;
-      final total = 64 + s.count * 48;
-      final data = BytesBuilder(copy: false);
-      for (var offset = 0; offset < total;) {
-        if (stopRequested) throw StateError('已取消下载；板端记录仍保留');
-        final length = math.min(192, total - offset);
-        Uint8List? bytes;
-        for (var attempt = 0; attempt < 3; attempt++) {
-          try {
-            bytes = await readBlock(s.id, offset, length);
-            if (bytes.length != length) {
-              throw const FormatException('Wrong block length');
-            }
-            break;
-          } catch (_) {
-            if (attempt == 2) rethrow;
-          }
-        }
-        data.add(bytes!);
-        offset += length;
-        progress = offset / total;
-        update('读取记录 ${(progress * 100).round()}%');
-      }
-      final finalStatus = TraceStatus.parse(await checked('TRACE STATUS'));
-      if (!finalStatus.ready ||
-          finalStatus.id != s.id ||
-          finalStatus.count != s.count) {
-        throw StateError('采集编号变化，已拒绝混合数据');
-      }
-      final parsed = TraceCapture.parse(data.takeBytes());
-      if (parsed.id != s.id) throw StateError('采集头编号不匹配');
+      final parsed = await readFrozenTrace(
+        s,
+        readBlock: (id, offset, length) {
+          if (stopRequested) throw StateError('已取消下载；板端记录仍保留');
+          return readBlock(id, offset, length);
+        },
+        readStatus: () async =>
+            TraceStatus.parse(await checked('TRACE STATUS')),
+        canRetry: (_) => !stopRequested,
+        onProgress: (value) {
+          progress = value;
+          update('读取记录 ${(progress * 100).round()}%');
+        },
+      );
       capture = parsed;
       update(parsed.interrupted ? '采集中断：仅显示中断前记录' : '采集完成');
     } catch (e) {

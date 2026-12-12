@@ -211,6 +211,7 @@ class BerAttempt {
   double elapsed = 0;
   BerEvidence? evidence;
   String? evidenceError;
+  String? failureTrace, failureTraceError;
   Map<String, Object?>? stageDiagnosis;
   Map<String, Object?> toJson() => {
     'sequence': sequence,
@@ -221,6 +222,8 @@ class BerAttempt {
     'stage_diagnosis': stageDiagnosis,
     'stage_evidence': evidence?.toJson(),
     'stage_evidence_error': evidenceError,
+    if (failureTrace != null) 'failure_trace_dtr': failureTrace,
+    if (failureTraceError != null) 'failure_trace_error': failureTraceError,
   };
 }
 

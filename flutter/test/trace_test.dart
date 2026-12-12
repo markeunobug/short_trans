@@ -9,9 +9,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:short_trans_host/trace_data.dart';
 import 'package:short_trans_host/trace_controller.dart';
+import 'package:short_trans_host/trace_packet.dart';
 import 'package:short_trans_host/trace_view.dart';
 
-Uint8List fixture({int mode = 1, int count = 512, bool wrap = false, int firmware = 19}) {
+Uint8List fixture({
+  int mode = 1,
+  int count = 512,
+  bool wrap = false,
+  int firmware = 19,
+}) {
   final b = Uint8List(64 + 48 * count);
   b.setAll(0, ascii.encode('DTR1'));
   final d = ByteData.sublistView(b);
@@ -62,10 +68,183 @@ Uint8List fixture({int mode = 1, int count = 512, bool wrap = false, int firmwar
 }
 
 void main() {
-  test('trace header accepts additive tuning firmware while keeping 0x13 captures', () {
-    expect(TraceCapture.parse(fixture(count: 1, firmware: 19)).records, hasLength(1));
-    expect(TraceCapture.parse(fixture(count: 1, firmware: 20)).records, hasLength(1));
+  void mark(Uint8List raw, int index, int flags, [int count = 0]) {
+    final at = 64 + index * 48;
+    ByteData.sublistView(raw).setUint32(at + 36, flags, Endian.little);
+    raw[at + 43] = count;
+  }
+
+  Uint8List packetFixture(int mode, int trigger, int mask) {
+    final raw = fixture(mode: mode);
+    for (var i = 0; i < 512; i++) {
+      mark(raw, i, 0);
+    }
+    ByteData.sublistView(raw).setUint16(30, trigger, Endian.little);
+    raw[34] = mask;
+    return raw;
+  }
+
+  int symbols(Uint8List raw, int first, List<int> bytes, {int end = 0}) {
+    var index = first;
+    for (final value in bytes) {
+      for (var bit = 7; bit >= 0; bit--) {
+        final last = index == first + (bytes.length * 8 - 1) * 3;
+        mark(raw, index, 8 | (((value >> bit) & 1) << 4) | (last ? end : 0), 1);
+        index += 3;
+      }
+    }
+    return index - 3;
+  }
+
+  test(
+    'sync trigger decodes observed FSK header, payload and CRC MSB-first',
+    () {
+      final raw = packetFixture(1, 50, 64);
+      symbols(raw, 5, [0x06, 0xb7], end: 1 << 7);
+      symbols(raw, 53, [0x10, 0x2a, 1, 0x45, 0x83, 0xab, 0xcd], end: 1 << 8);
+      final capture = TraceCapture.parse(raw);
+      final decoded = TracePackets(capture);
+      final packet = decoded.atTrigger(capture)!;
+      expect(packet.end, TracePacketEnd.good);
+      expect(packet.bytes.map((byte) => byte.hex), [
+        '06',
+        'B7',
+        '10',
+        '2A',
+        '01',
+        '45',
+        '83',
+        'AB',
+        'CD',
+      ]);
+      expect(packet.bytes[6].field, '载荷[0]');
+      expect(packet.bytes[6].bits, '10000011');
+      expect(packet.bytes[2].first, 53);
+    },
+  );
+
+  test('CRC trigger aligns a clipped tail without inventing header fields', () {
+    final raw = packetFixture(1, 70, 16);
+    symbols(raw, 1, [0x93, 0xab, 0xcd], end: 1 << 9);
+    final capture = TraceCapture.parse(raw);
+    final packet = TracePackets(capture).atTrigger(capture)!;
+    expect(packet.sync, isNull);
+    expect(packet.end, TracePacketEnd.crc);
+    expect(packet.bytes.map((byte) => byte.field), [
+      '尾部倒数第 3 字节',
+      'CRC16 高字节',
+      'CRC16 低字节',
+    ]);
+    expect(packet.bytes.last.last, 70);
   });
+
+  test(
+    'CRC trigger keeps earlier full byte groups and marks them inferred',
+    () {
+      final raw = packetFixture(1, 262, 16);
+      mark(raw, 1, 8 | 16, 1); // Partial byte at the start of the trace.
+      symbols(raw, 73, [
+        0x12,
+        0x34,
+        0x01,
+        0x02,
+        0x03,
+        0x04,
+        0xd6,
+        0xff,
+      ], end: 1 << 9);
+      final capture = TraceCapture.parse(raw);
+      final bytes = TracePackets(capture).atTrigger(capture)!.bytes;
+      expect(bytes.map((byte) => byte.hex), [
+        '12',
+        '34',
+        '01',
+        '02',
+        '03',
+        '04',
+        'D6',
+        'FF',
+      ]);
+      expect(bytes.where((byte) => byte.inferred).map((byte) => byte.hex), [
+        '12',
+        '34',
+      ]);
+      expect(bytes.first.first, 73);
+      expect(bytes.last.field, 'CRC16 低字节');
+    },
+  );
+
+  test('OOK replay anchors the body and loss discards an incomplete byte', () {
+    final raw = packetFixture(2, 55, 8);
+    mark(raw, 5, (1 << 17) | (1 << 7) | 8, 16);
+    symbols(raw, 8, [0x10, 0xff]);
+    mark(raw, 32, (1 << 17) | 8, 2);
+    mark(raw, 55, 1 << 6);
+    final capture = TraceCapture.parse(raw);
+    final packet = TracePackets(capture).atTrigger(capture)!;
+    expect(packet.end, TracePacketEnd.lockLost);
+    expect(packet.alignmentLost, isTrue);
+    expect(packet.bytes.single.hex, '10');
+  });
+
+  test('lock trigger cannot associate a frame from the next acquisition', () {
+    final raw = packetFixture(1, 5, 4);
+    mark(raw, 5, 1 << 2);
+    mark(raw, 8, 1 << 6);
+    mark(raw, 10, 1 << 7);
+    final capture = TraceCapture.parse(raw);
+    expect(TracePackets(capture).atTrigger(capture), isNull);
+  });
+
+  testWidgets('offline trigger and byte cursor use captured packet data', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final raw = packetFixture(2, 70, 16);
+    symbols(raw, 1, [0x93, 0xab, 0xcd], end: 1 << 9);
+    final controller = TraceController(
+      command: (_) async => 'OK TRACE ACK',
+      readBlock: (_, _, _) async => Uint8List(0),
+      changed: () {},
+    )..capture = TraceCapture.parse(raw);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TraceView(controller: controller, connected: false),
+        ),
+      ),
+    );
+    expect(find.textContaining('本次抓包 · CRC 错误'), findsOneWidget);
+    final decisionPlot = find.byWidgetPredicate(
+      (widget) =>
+          widget is CustomPaint &&
+          widget.painter is TracePlot &&
+          (widget.painter! as TracePlot).bytes != null,
+    );
+    final topLeft = tester.getTopLeft(decisionPlot);
+    final width = tester.getSize(decisionPlot).width;
+    await tester.tapAt(topLeft + Offset(70 + (width - 90) * 60 / 511, 154));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('CRC16 低字节 · 0xCD · 11001101'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test(
+    'trace header accepts additive tuning firmware while keeping 0x13 captures',
+    () {
+      expect(
+        TraceCapture.parse(fixture(count: 1, firmware: 19)).records,
+        hasLength(1),
+      );
+      expect(
+        TraceCapture.parse(fixture(count: 1, firmware: 20)).records,
+        hasLength(1),
+      );
+    },
+  );
   test('CRC known vector, signed 33-bit domain and sample rollover', () {
     expect(traceCrc16(ascii.encode('123456789')), 0x29b1);
     final b = fixture(count: 2, wrap: true);
@@ -103,7 +282,43 @@ void main() {
       expect(() => TraceBlock.parse(Uint8List(12)), throwsFormatException);
     },
   );
-  final wireFile = File('../_codex/trace/uart_capture.bin');
+  test('downloads all 1024 records including offsets above 0x7fff', () async {
+    final raw = fixture(count: 1024, wrap: true);
+    final status = TraceStatus.parse(
+      'OK TRACE status=6 id=1 count=1024 trigger=1023 depth=1024',
+    );
+    var nextOffset = 0;
+    final capture = await readFrozenTrace(
+      status,
+      readBlock: (id, offset, length) async {
+        expect(id, 1);
+        expect(offset, nextOffset);
+        nextOffset += length;
+        return Uint8List.sublistView(raw, offset, nextOffset);
+      },
+      readStatus: () async => status,
+      canRetry: (_) => false,
+    );
+    expect(nextOffset, 49216);
+    expect(capture.raw, raw);
+    expect(capture.triggerIndex, 1023);
+    expect(capture.timeMs(capture.records.first), -1023);
+    expect(capture.timeMs(capture.records.last), 0);
+    expect(
+      () => TraceStatus.parse(
+        'OK TRACE status=6 id=1 count=1024 trigger=1023 depth=512',
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => TraceCapture.parse(fixture(count: 1025)),
+      throwsFormatException,
+    );
+  });
+  final wireFile = File(
+    Platform.environment['TRACE_UART_FIXTURE'] ??
+        '../_codex/trace/uart_capture.bin',
+  );
   test(
     'RTL SPI capture -> native ARM framing -> fragmented Dart serial parser',
     () {
@@ -114,9 +329,11 @@ void main() {
       );
       final wire = wireFile.readAsBytesSync();
       decoder.add(ascii.encode('OK PONG\r\n'));
+      decoder.expectBlock();
       for (final b in wire) {
         decoder.add([b]);
       }
+      decoder.clear();
       decoder.add(ascii.encode('OK TRACE ACK\r\n'));
       expect(lines, ['OK PONG', 'OK TRACE ACK']);
       expect(blocks.length, 3);
@@ -146,6 +363,16 @@ void main() {
     },
     skip: !wireFile.existsSync(),
   );
+  test('ASCII survives a stray zero and a timed-out TRACE block', () {
+    final lines = <String>[];
+    final decoder = TraceSerialDecoder(onLine: lines.add, onBlock: (_) {});
+    decoder.add([0, ...ascii.encode('OK PONG\r\n')]);
+    decoder.expectBlock();
+    decoder.add([0, 4, 65]); // Incomplete COBS response.
+    decoder.clear();
+    decoder.add(ascii.encode('OK TRACE ACK\r\n'));
+    expect(lines, ['OK PONG', 'OK TRACE ACK']);
+  });
   test('controller retries individual blocks and verifies final id', () async {
     final raw = fixture(count: 2);
     var reads = 0;

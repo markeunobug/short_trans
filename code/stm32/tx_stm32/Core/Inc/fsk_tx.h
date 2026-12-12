@@ -27,6 +27,8 @@ extern "C" {
 #define FSK_TX_PREAMBLE                0xAAAAU
 #define FSK_TX_INTERFRAME_SILENCE_MS   100U
 #define FSK_TX_PROTOCOL_VERSION_TIME   2U
+#define FSK_TX_PROTOCOL_VERSION_SHORT  3U
+#define FSK_TX_SHORT_SYNC_WORD         0xD200U
 #define FSK_TX_FRAME_TYPE_DATA         0U
 #define FSK_TX_FRAME_TYPE_TIME_BASE    1U
 #define FSK_TX_DATA_TIME_BYTES         3U
@@ -76,6 +78,7 @@ typedef struct
 {
     uint8_t initialized;
     uint8_t running;
+    uint8_t stream_ready;
     FskTx_Mode selected_mode;
     FskTx_Mode active_mode;
     FskTx_Modulation modulation;
@@ -124,7 +127,9 @@ FskTx_Result FskTx_RequestTimeBase(void);
 FskTx_Result FskTx_SelectMode(FskTx_Mode mode);
 FskTx_Result FskTx_SelectModulation(FskTx_Modulation modulation);
 FskTx_Result FskTx_Start(void);
+FskTx_Result FskTx_StartShort(void);
 FskTx_Result FskTx_Stop(void);
+void FskTx_SetUartBaud(uint32_t baud);
 void FskTx_GetStatus(FskTx_Status *status);
 
 /*

@@ -59,7 +59,7 @@ module ber_observer (
     wire [255:0] event_record = {
         state, {6'd0,timing_adjust}, {4'd0,phase}, confidence,
         {7'd0,hard_bit}, {1'b0,payload_bytes}, {6'd0,symbol_state}, {4'd0,parser_state},
-        31'd0, threshold, 31'd0, energy, event_mask, (arm ? 32'd0 : cycles)};
+        31'd0, threshold, 31'd0, energy, (arm ? 32'h00010000 : event_mask), (arm ? 32'd0 : cycles)};
     wire [7:0] flags = {4'd0, (counters[16] != 0), (active ? chain_available : frozen_chain), frozen, active};
     reg [767:0] summary;
     integer i,k;
@@ -109,8 +109,8 @@ module ber_observer (
                 active<=1;frozen<=0;window_id<=window_id+1'b1;
                 cycles<=0;max_energy<=0;fault_seen<=0;
                 event_count<=1;event_write<=1;page<=0;
-                previous_carrier<=0;previous_locked<=0;previous_chain<=1;
-                previous_fault<=0;previous_clipped<=0;previous_parser_state<=parser_state;
+                previous_carrier<=carrier;previous_locked<=locked;previous_chain<=chain_available;
+                previous_fault<=external_fault;previous_clipped<=clipped;previous_parser_state<=parser_state;
                 for(i=0;i<17;i=i+1)counters[i]<=0;
             end else if (active) begin
                 cycles<=inc_sat(cycles);

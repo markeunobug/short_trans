@@ -29,3 +29,14 @@ set_false_path -from [get_ports {ADC_SDA}]
 # to pin delay without inventing an unrelated external capture clock.
 set_max_delay 100 -to [get_ports {ADC_SCL ADC_SDA SPI1_MISO}]
 set_min_delay 0 -to [get_ports {ADC_SCL ADC_SDA SPI1_MISO}]
+
+# Each Gray bit must reach the first synchronizer within one source clock
+# period. Keep 10% headroom for both relative skew and point-to-point delay.
+set sample_fifo_wr_gray [get_registers {*u_sample_fifo|wr_gray[*]}]
+set sample_fifo_rd_gray [get_registers {*u_sample_fifo|rd_gray[*]}]
+set sample_fifo_wr_meta [get_registers {*u_sample_fifo|wr_gray_rd_ff1[*]}]
+set sample_fifo_rd_meta [get_registers {*u_sample_fifo|rd_gray_wr_ff1[*]}]
+set_max_skew -from $sample_fifo_wr_gray -to $sample_fifo_wr_meta 292.968
+set_max_skew -from $sample_fifo_rd_gray -to $sample_fifo_rd_meta 29.999
+set_net_delay -from $sample_fifo_wr_gray -to $sample_fifo_wr_meta -max 292.968
+set_net_delay -from $sample_fifo_rd_gray -to $sample_fifo_rd_meta -max 29.999

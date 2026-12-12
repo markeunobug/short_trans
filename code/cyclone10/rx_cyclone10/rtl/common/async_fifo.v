@@ -35,9 +35,11 @@ module async_fifo #(
     reg [DATA_WIDTH-1:0] mem [0:FIFO_DEPTH-1];
 
     reg [PTR_WIDTH-1:0] wr_bin;
-    reg [PTR_WIDTH-1:0] wr_gray;
+    // Retain the Gray MSBs as explicit CDC launch registers for TimeQuest.
+    // Synthesis can otherwise merge each with its identical binary MSB.
+    (* preserve, dont_merge *) reg [PTR_WIDTH-1:0] wr_gray;
     reg [PTR_WIDTH-1:0] rd_bin;
-    reg [PTR_WIDTH-1:0] rd_gray;
+    (* preserve, dont_merge *) reg [PTR_WIDTH-1:0] rd_gray;
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg [PTR_WIDTH-1:0] rd_gray_wr_ff1;

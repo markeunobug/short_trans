@@ -40,7 +40,7 @@ def main() -> None:
     assert "GPIO_AF5_SPI1" in adapter
     assert "FPGA_RX_SPI_TARGET_HZ 1000000UL" in adapter
     assert "fpga_rx_spi_stm32_init(" in main_source
-    assert "fpga_rx_spi_drop_frame(&fpga_rx)" in main_source
+    assert "fpga_rx_spi_recover_frame(&fpga_rx)" in main_source
     assert "fpga_rx_spi_pop_frame(&fpga_rx)" in main_source
     assert "UART_ADVFEATURE_SWAP_ENABLE" in main_source
     assert "rs485_half_duplex_init(&rs485a" in main_source

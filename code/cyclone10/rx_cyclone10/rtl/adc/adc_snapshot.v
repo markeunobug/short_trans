@@ -43,13 +43,13 @@ module adc_snapshot (
         end else begin
             read_valid <= 1'b0;
 
-            // A trigger is accepted only when no captured image is pending.
-            // The first sample captured is the first sample_valid after this
-            // trigger cycle.
-            if (snapshot_trigger && !snapshot_busy && !snapshot_ready) begin
+            // A trigger replaces any unread image when capture is idle.
+            // Capture starts with the first sample_valid after this cycle.
+            if (snapshot_trigger && !snapshot_busy) begin
                 write_index       <= 10'd0;
                 read_index        <= 10'd0;
                 snapshot_busy     <= 1'b1;
+                snapshot_ready    <= 1'b0;
                 samples_remaining <= 11'd0;
             end else if (snapshot_busy && sample_valid) begin
                 if (write_index == 10'd1023) begin

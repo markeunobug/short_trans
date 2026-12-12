@@ -5,6 +5,7 @@
 module fsk_demod_core (
     input  wire                  clk,
     input  wire                  reset_n,
+    input  wire                  soft_clear,
     input  wire                  sample_valid,
     input  wire signed [19:0]    sample_data,
     input  wire                  noise_track_enable,
@@ -30,6 +31,7 @@ module fsk_demod_core (
     fsk_iq_correlator correlator (
         .clk                  (clk),
         .reset_n              (reset_n),
+        .soft_clear             (soft_clear),
         .sample_valid         (sample_valid),
         .sample_data          (sample_data),
         .confidence_threshold (confidence_threshold),
@@ -46,6 +48,7 @@ module fsk_demod_core (
     fsk_noise_tracker noise_tracker (
         .clk                    (clk),
         .reset_n                (reset_n),
+        .soft_clear             (soft_clear),
         .metric_valid           (metric_valid),
         .total_energy           (total_energy),
         .noise_track_enable     (noise_track_enable),

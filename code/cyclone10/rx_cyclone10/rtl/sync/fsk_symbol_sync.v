@@ -6,6 +6,7 @@ module fsk_symbol_sync #(
     parameter integer ENERGY_WIDTH = 33,
     parameter integer CONFIDENCE_WIDTH = 8,
     parameter integer PHASE_COUNT = 10,
+    parameter integer SHORT_SUPPORT = 0,
     parameter integer PREAMBLE_BITS = 16,
     parameter [PREAMBLE_BITS-1:0] PREAMBLE_PATTERN = 16'hAAAA,
     parameter integer PREAMBLE_MIN_MATCHES = 14,
@@ -16,12 +17,14 @@ module fsk_symbol_sync #(
 ) (
     input  wire                              clk,
     input  wire                              reset_n,
+    input  wire                              soft_clear,
     input  wire                              metric_valid,
     input  wire                              hard_bit,
     input  wire [ENERGY_WIDTH-1:0]           total_energy,
     input  wire [CONFIDENCE_WIDTH-1:0]       confidence,
     input  wire                              carrier_present,
     input  wire [CONFIDENCE_WIDTH-1:0]       preamble_confidence_threshold,
+    input  wire                              short_mode,
     input  wire                              frame_sync_found,
     input  wire                              frame_end,
 
@@ -31,6 +34,7 @@ module fsk_symbol_sync #(
     output reg                               preamble_detected,
     output reg                               lock_lost,
     output reg                               search_timeout,
+    output reg                               sync_search_timeout,
     output reg                               bit_valid,
     output reg                               bit_value,
     output reg  [ENERGY_WIDTH-1:0]           symbol_energy,
@@ -134,16 +138,20 @@ module fsk_symbol_sync #(
         end
     endfunction
 
+    wire short_active = (SHORT_SUPPORT != 0) && short_mode;
     wire [SAMPLE_COUNT_WIDTH-1:0] evaluation_matches =
-        count_matches(phase_bits[evaluation_phase]);
+        count_matches(short_active ?
+            (((phase_bits[evaluation_phase] ^ PREAMBLE_PATTERN) & 8'hFF) ^ PREAMBLE_PATTERN) :
+            phase_bits[evaluation_phase]);
     wire [SAMPLE_COUNT_WIDTH-1:0] evaluation_carrier_hits =
         count_carrier_hits(phase_carrier[evaluation_phase]);
     wire evaluation_candidate =
-        (phase_sample_count[evaluation_phase] == PREAMBLE_BITS) &&
-        (evaluation_matches >= PREAMBLE_MIN_MATCHES) &&
-        (evaluation_carrier_hits >= PREAMBLE_MIN_CARRIER_HITS) &&
-        (phase_confidence_sum[evaluation_phase] >=
-            {preamble_confidence_threshold, 4'b0000});
+        (phase_sample_count[evaluation_phase] == (short_active ? 8 : PREAMBLE_BITS)) &&
+        (evaluation_matches >= (short_active ? PREAMBLE_BITS - 1 : PREAMBLE_MIN_MATCHES)) &&
+        (evaluation_carrier_hits >= (short_active ? 7 : PREAMBLE_MIN_CARRIER_HITS)) &&
+        (phase_confidence_sum[evaluation_phase] >= (short_active ?
+            {1'b0, preamble_confidence_threshold, 3'b000} :
+            {preamble_confidence_threshold, 4'b0000}));
     wire evaluation_better = !best_found ||
         (evaluation_matches > best_matches) ||
         ((evaluation_matches == best_matches) &&
@@ -160,8 +168,8 @@ module fsk_symbol_sync #(
     assign carrier_active = (state != ST_CARRIER);
     assign sync_locked = (state == ST_LOCKED);
 
-    always @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
+    task clear_state;
+        begin
             state                         <= ST_CARRIER;
             carrier_run                   <= 3'd0;
             search_phase                  <= {PHASE_WIDTH{1'b0}};
@@ -190,6 +198,7 @@ module fsk_symbol_sync #(
             preamble_detected             <= 1'b0;
             lock_lost                     <= 1'b0;
             search_timeout                <= 1'b0;
+            sync_search_timeout           <= 1'b0;
             bit_valid                     <= 1'b0;
             bit_value                     <= 1'b0;
             symbol_energy                 <= {ENERGY_WIDTH{1'b0}};
@@ -204,10 +213,19 @@ module fsk_symbol_sync #(
                 phase_energy_sum[reset_index]    <= {ENERGY_SUM_WIDTH{1'b0}};
                 phase_sample_count[reset_index]  <= {SAMPLE_COUNT_WIDTH{1'b0}};
             end
-        end else begin
+        end
+    endtask
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n)
+            clear_state();
+        else if (soft_clear)
+            clear_state();
+        else begin
             preamble_detected <= 1'b0;
             lock_lost         <= 1'b0;
             search_timeout    <= 1'b0;
+            sync_search_timeout <= 1'b0;
             bit_valid         <= 1'b0;
             timing_adjust     <= 2'sd0;
 
@@ -307,7 +325,8 @@ module fsk_symbol_sync #(
                         else
                             search_phase <= search_phase + 1'b1;
 
-                        if (search_metric_count == TOTAL_SEARCH_METRICS - 1) begin
+                        if (search_metric_count == (short_active ? 8 * PHASE_COUNT - 1 :
+                                                    TOTAL_SEARCH_METRICS - 1)) begin
                             evaluation_pending <= 1'b1;
                             evaluation_phase <= {PHASE_WIDTH{1'b0}};
                             best_found <= 1'b0;
@@ -367,7 +386,7 @@ module fsk_symbol_sync #(
                                     early_confidence_valid  <= 1'b0;
                                 end else if ((SYNC_TIMEOUT_SYMBOLS != 0) &&
                                              !frame_sync_seen && !frame_sync_found &&
-                                             (locked_symbol_count == SYNC_TIMEOUT_SYMBOLS)) begin
+                                             (locked_symbol_count == (short_active ? 12 : SYNC_TIMEOUT_SYMBOLS))) begin
                                     // Check before the next bit, after the parser has
                                     // had time to match the last permitted bit.
                                     state               <= ST_WAIT_IDLE;
@@ -375,6 +394,7 @@ module fsk_symbol_sync #(
                                     rearm_low_count     <= 4'd0;
                                     lock_lost           <= 1'b1;
                                     search_timeout      <= 1'b1;
+                                    sync_search_timeout <= 1'b1;
                                 end else begin
                                     bit_valid          <= 1'b1;
                                     bit_value          <= hard_bit;

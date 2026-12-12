@@ -27,6 +27,11 @@ typedef struct
     TIM_HandleTypeDef *htim;
     uint16_t dma_buffer[FSK_TX_DMA_SAMPLES];
     uint8_t payload[FSK_TX_MAX_PAYLOAD_BYTES];
+    uint8_t active_payload[FSK_TX_MAX_PAYLOAD_BYTES];
+    uint8_t active_payload_length;
+    uint8_t active_version;
+    uint8_t active_frame_type;
+    uint8_t active_sequence;
     uint8_t frame_body[FSK_TX_FRAME_BODY_MAX_BYTES];
     volatile uint8_t initialized;
     volatile uint8_t running;
@@ -44,6 +49,8 @@ typedef struct
     volatile uint32_t configured_tick_ms;
     volatile uint32_t base_time_s;
     volatile uint32_t base_tick_ms;
+    uint32_t frame_base_tick_ms;
+    uint8_t base_valid;
     volatile uint32_t elapsed_10ms;
     volatile uint32_t frame_timestamp;
     volatile uint16_t sweep_sequence;
@@ -283,16 +290,15 @@ static void FskTx_LatchPacketTime(void)
 {
     uint32_t now_ms = HAL_GetTick();
 
-    if (s_tx.frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
+    if (s_tx.active_frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
     {
-        s_tx.base_time_s = FskTx_CurrentTimeSeconds(now_ms);
-        s_tx.base_tick_ms = now_ms;
+        s_tx.frame_base_tick_ms = now_ms;
         s_tx.elapsed_10ms = 0U;
-        s_tx.frame_timestamp = s_tx.base_time_s;
+        s_tx.frame_timestamp = FskTx_CurrentTimeSeconds(now_ms);
     }
     else
     {
-        s_tx.elapsed_10ms = (s_tx.time_valid != 0U)
+        s_tx.elapsed_10ms = (s_tx.base_valid != 0U)
                                 ? ((now_ms - s_tx.base_tick_ms) /
                                    FSK_TX_ELAPSED_UNIT_MS)
                                 : 0U;
@@ -303,26 +309,27 @@ static void FskTx_LatchPacketTime(void)
 static void FskTx_BuildFrameBody(void)
 {
     uint16_t crc16;
-    uint8_t payload_length = (s_tx.frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
+    uint8_t payload_length = (s_tx.active_frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
                                  ? 0U
-                                 : s_tx.payload_length;
-    uint8_t time_bytes = (s_tx.frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
+                                 : s_tx.active_payload_length;
+    uint8_t time_bytes = (s_tx.active_frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
                              ? FSK_TX_BASE_TIME_BYTES
-                             : FSK_TX_DATA_TIME_BYTES;
+                             : (s_tx.active_version == FSK_TX_PROTOCOL_VERSION_SHORT ? 0U :
+                                FSK_TX_DATA_TIME_BYTES);
     uint16_t payload_offset = (uint16_t)(FSK_TX_HEADER_BYTES + time_bytes);
 
-    s_tx.frame_body[0] = (uint8_t)((s_tx.version << 4U) |
-                                   (s_tx.frame_type & 0x0FU));
-    s_tx.frame_body[1] = s_tx.sequence;
+    s_tx.frame_body[0] = (uint8_t)((s_tx.active_version << 4U) |
+                                   (s_tx.active_frame_type & 0x0FU));
+    s_tx.frame_body[1] = s_tx.active_sequence;
     s_tx.frame_body[2] = payload_length;
     s_tx.frame_body[3] = FskTx_Crc8Atm(s_tx.frame_body, 3U);
 
-    if (s_tx.frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
+    if (s_tx.active_frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
     {
         FskTx_WriteBe32(&s_tx.frame_body[FSK_TX_HEADER_BYTES],
                         s_tx.frame_timestamp);
     }
-    else
+    else if (time_bytes != 0U)
     {
         FskTx_WriteBe24(&s_tx.frame_body[FSK_TX_HEADER_BYTES],
                         s_tx.frame_timestamp);
@@ -331,7 +338,7 @@ static void FskTx_BuildFrameBody(void)
     if (payload_length != 0U)
     {
         memcpy(&s_tx.frame_body[payload_offset],
-               s_tx.payload,
+               s_tx.active_payload,
                payload_length);
     }
 
@@ -365,7 +372,7 @@ static void FskTx_ResetGenerator(FskTx_Mode mode)
 
 static uint8_t FskTx_GetWordBit(uint16_t word, uint16_t bit_index)
 {
-    return (uint8_t)((word >> (15U - bit_index)) & 1U);
+    return bit_index < 16U ? (uint8_t)((word >> (15U - bit_index)) & 1U) : 0U;
 }
 
 static uint8_t FskTx_GetBodyBit(uint16_t bit_index)
@@ -379,6 +386,8 @@ static int8_t FskTx_NextPacketSymbol(void)
 {
     uint8_t bit_value;
 
+    const uint16_t acquisition_bits =
+        s_tx.active_version == FSK_TX_PROTOCOL_VERSION_SHORT ? 8U : 16U;
     for (;;)
     {
         switch (s_tx.packet_stage)
@@ -398,7 +407,7 @@ static int8_t FskTx_NextPacketSymbol(void)
             case PACKET_STAGE_PREAMBLE:
                 bit_value = FskTx_GetWordBit(FSK_TX_PREAMBLE,
                                              s_tx.packet_bit_index++);
-                if (s_tx.packet_bit_index == 16U)
+                if (s_tx.packet_bit_index >= acquisition_bits)
                 {
                     s_tx.packet_stage = PACKET_STAGE_SYNC;
                     s_tx.packet_bit_index = 0U;
@@ -406,9 +415,10 @@ static int8_t FskTx_NextPacketSymbol(void)
                 return (int8_t)bit_value;
 
             case PACKET_STAGE_SYNC:
-                bit_value = FskTx_GetWordBit(FSK_TX_SYNC_WORD,
+                bit_value = FskTx_GetWordBit(acquisition_bits == 8U ?
+                                             FSK_TX_SHORT_SYNC_WORD : FSK_TX_SYNC_WORD,
                                              s_tx.packet_bit_index++);
-                if (s_tx.packet_bit_index == 16U)
+                if (s_tx.packet_bit_index >= acquisition_bits)
                 {
                     s_tx.packet_stage = PACKET_STAGE_BODY;
                     s_tx.packet_bit_index = 0U;
@@ -429,6 +439,13 @@ static int8_t FskTx_NextPacketSymbol(void)
                 {
                     --s_tx.silence_symbols_remaining;
                     return -1;
+                }
+                if (s_tx.active_frame_type == FSK_TX_FRAME_TYPE_TIME_BASE)
+                {
+                    s_tx.base_time_s = s_tx.frame_timestamp;
+                    s_tx.base_tick_ms = s_tx.frame_base_tick_ms;
+                    s_tx.base_valid = 1U;
+                    s_tx.time_base_pending = 0U;
                 }
                 s_tx.packet_stage = PACKET_STAGE_DONE;
                 s_tx.running = 0U;
@@ -768,6 +785,11 @@ FskTx_Result FskTx_SetFrameMetadata(uint8_t version,
     }
 
     primask = FskTx_EnterCritical();
+    if ((s_tx.running != 0U) && (s_tx.active_mode == FSK_TX_MODE_PACKET))
+    {
+        FskTx_ExitCritical(primask);
+        return FSK_TX_ERROR_BUSY;
+    }
     s_tx.version = version;
     s_tx.frame_type = frame_type;
     s_tx.sequence = sequence;
@@ -828,6 +850,11 @@ FskTx_Result FskTx_SetTime(uint16_t year,
     days += (uint32_t)(day - 1U);
 
     primask = FskTx_EnterCritical();
+    if (s_tx.running && s_tx.active_mode == FSK_TX_MODE_PACKET)
+    {
+        FskTx_ExitCritical(primask);
+        return FSK_TX_ERROR_BUSY;
+    }
     s_tx.configured_time_s = (days * 86400UL) +
                              ((uint32_t)hour * 3600UL) +
                              ((uint32_t)minute * 60UL) + second;
@@ -841,13 +868,15 @@ FskTx_Result FskTx_SetTime(uint16_t year,
 
 FskTx_Result FskTx_RequestTimeBase(void)
 {
-    if (s_tx.time_valid == 0U)
-    {
-        return FSK_TX_ERROR_COMMAND;
-    }
-    s_tx.time_base_pending = 1U;
-    s_tx.version = FSK_TX_PROTOCOL_VERSION_TIME;
-    return FSK_TX_OK;
+    const uint32_t primask = FskTx_EnterCritical();
+    FskTx_Result result = FSK_TX_OK;
+    if (s_tx.time_valid == 0U) result = FSK_TX_ERROR_COMMAND;
+    else if (s_tx.running && s_tx.active_mode == FSK_TX_MODE_PACKET)
+        result = FSK_TX_ERROR_BUSY;
+    else
+        s_tx.time_base_pending = 1U;
+    FskTx_ExitCritical(primask);
+    return result;
 }
 
 FskTx_Result FskTx_SelectMode(FskTx_Mode mode)
@@ -886,7 +915,18 @@ FskTx_Result FskTx_SelectModulation(FskTx_Modulation modulation)
     return FSK_TX_OK;
 }
 
-FskTx_Result FskTx_Start(void)
+static uint8_t FskTx_StreamReady(void)
+{
+    if (s_tx.initialized == 0U) return 0U;
+#if defined(DAC_FLAG_DMAUDR1)
+    if (__HAL_DAC_GET_FLAG(s_tx.hdac, DAC_FLAG_DMAUDR1)) return 0U;
+#endif
+    return ((s_tx.hdac->DMA_Handle1->Instance->CCR & DMA_CCR_EN) != 0U) &&
+           (HAL_DMA_GetError(s_tx.hdac->DMA_Handle1) == 0U) &&
+           (HAL_DAC_GetError(s_tx.hdac) == 0U);
+}
+
+static FskTx_Result FskTx_StartPacketOrTone(uint8_t short_frame)
 {
     uint32_t primask;
 
@@ -902,22 +942,60 @@ FskTx_Result FskTx_Start(void)
         return FSK_TX_ERROR_SYNC_WORD_UNAVAILABLE;
     }
 
-    if (s_tx.selected_mode == FSK_TX_MODE_PACKET)
+    primask = FskTx_EnterCritical();
+    if (!FskTx_StreamReady())
+    {
+        s_tx.last_error = FSK_TX_ERROR_HAL;
+        FskTx_ExitCritical(primask);
+        return FSK_TX_ERROR_HAL;
+    }
+
+    if (short_frame != 0U &&
+        (s_tx.selected_mode != FSK_TX_MODE_PACKET ||
+         s_tx.modulation != FSK_TX_MODULATION_FSK || s_tx.payload_length != 4U ||
+         s_tx.running != 0U))
+    {
+        FskTx_ExitCritical(primask);
+        return FSK_TX_ERROR_ARGUMENT;
+    }
+
+    if (short_frame != 0U)
+    {
+        s_tx.version = FSK_TX_PROTOCOL_VERSION_SHORT;
+        s_tx.frame_type = FSK_TX_FRAME_TYPE_DATA;
+    }
+    else if (s_tx.selected_mode == FSK_TX_MODE_PACKET)
     {
         s_tx.version = FSK_TX_PROTOCOL_VERSION_TIME;
         s_tx.frame_type = (s_tx.time_base_pending != 0U)
                               ? FSK_TX_FRAME_TYPE_TIME_BASE
                               : FSK_TX_FRAME_TYPE_DATA;
-        s_tx.time_base_pending = 0U;
     }
 
-    primask = FskTx_EnterCritical();
+    if (s_tx.selected_mode == FSK_TX_MODE_PACKET)
+    {
+        s_tx.active_version = s_tx.version;
+        s_tx.active_frame_type = s_tx.frame_type;
+        s_tx.active_sequence = s_tx.sequence;
+        s_tx.active_payload_length = s_tx.payload_length;
+        memcpy(s_tx.active_payload, s_tx.payload, s_tx.active_payload_length);
+    }
     // Keep the DAC/DMA stream enabled to avoid output transients on each send.
     FskTx_ResetGenerator(s_tx.selected_mode);
     s_tx.running = (s_tx.selected_mode != FSK_TX_MODE_SILENCE) ? 1U : 0U;
     s_tx.last_error = FSK_TX_OK;
     FskTx_ExitCritical(primask);
     return FSK_TX_OK;
+}
+
+FskTx_Result FskTx_Start(void)
+{
+    return FskTx_StartPacketOrTone(0U);
+}
+
+FskTx_Result FskTx_StartShort(void)
+{
+    return FskTx_StartPacketOrTone(1U);
 }
 
 FskTx_Result FskTx_Stop(void)
@@ -937,6 +1015,19 @@ FskTx_Result FskTx_Stop(void)
     return FSK_TX_OK;
 }
 
+void FskTx_SetUartBaud(uint32_t baud)
+{
+    const uint32_t budget = (uint32_t)(((uint64_t)HAL_RCC_GetHCLKFreq() * 10U +
+                                       baud - 1U) / baud);
+    const uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    s_tx.render_uart_budget_cycles = budget;
+    s_tx.render_max_cycles = 0U;
+    s_tx.render_over_uart_budget_count = 0U;
+    s_tx.render_call_count = 0U;
+    if (irq == 0U) __enable_irq();
+}
+
 void FskTx_GetStatus(FskTx_Status *status)
 {
     uint32_t primask;
@@ -949,6 +1040,7 @@ void FskTx_GetStatus(FskTx_Status *status)
     primask = FskTx_EnterCritical();
     status->initialized = s_tx.initialized;
     status->running = s_tx.running;
+    status->stream_ready = FskTx_StreamReady();
     status->selected_mode = s_tx.selected_mode;
     status->active_mode = s_tx.active_mode;
     status->modulation = s_tx.modulation;
@@ -1115,19 +1207,24 @@ static FskTx_Result FskTx_StartSweepTone(uint16_t sequence,
         return FSK_TX_ERROR_ARGUMENT;
     }
 
-    result = FskTx_SetAmplitude(amplitude);
-    if (result != FSK_TX_OK)
+    if (amplitude > FSK_TX_MAX_AMPLITUDE) return FSK_TX_ERROR_ARGUMENT;
+    const uint32_t phase = (uint32_t)(
+        (((uint64_t)frequency_hz << 32U) + (FSK_TX_SAMPLE_RATE_HZ / 2U)) /
+        FSK_TX_SAMPLE_RATE_HZ);
+    const uint32_t primask = FskTx_EnterCritical();
+    if (!FskTx_StreamReady())
     {
-        return result;
+        FskTx_ExitCritical(primask);
+        return FSK_TX_ERROR_HAL;
     }
+    s_tx.amplitude = amplitude;
     s_tx.sweep_sequence = sequence;
     s_tx.sweep_frequency_hz = frequency_hz;
-    s_tx.sweep_phase_increment = (uint32_t)(
-        ((((uint64_t)frequency_hz << 32U) +
-          (FSK_TX_SAMPLE_RATE_HZ / 2U)) /
-         FSK_TX_SAMPLE_RATE_HZ));
+    s_tx.sweep_phase_increment = phase;
     s_tx.selected_mode = FSK_TX_MODE_SWEEP_TONE;
-    return FskTx_Start();
+    result = FskTx_Start();
+    FskTx_ExitCritical(primask);
+    return result;
 }
 
 static int8_t FskTx_HexNibble(char value)
@@ -1322,7 +1419,9 @@ static uint8_t FskTx_ParseSetTime(const char *text)
         }
         return 0U;
     }
-    if ((field != 5U) || (digits == 0U))
+    if ((field != 5U) || (digits == 0U) || (fields[0] > 2099U) ||
+        (fields[1] > 12U) || (fields[2] > 31U) || (fields[3] > 23U) ||
+        (fields[4] > 59U) || (fields[5] > 59U))
     {
         return 0U;
     }
@@ -1456,33 +1555,12 @@ FskTx_Result FskTx_HandleUartCommand(const char *line,
     else if (FskTx_TokenEquals(line, "META") != 0U)
     {
         uint32_t fields[3];
-        uint8_t field_index;
-        const char *argument = FskTx_AfterToken(line);
-        char token[4];
-
-        result = FSK_TX_OK;
-        for (field_index = 0U; field_index < 3U; ++field_index)
+        if (FskTx_ParseUnsignedFields(FskTx_AfterToken(line), fields, 3U) &&
+            fields[0] == FSK_TX_PROTOCOL_VERSION_TIME &&
+            fields[1] == FSK_TX_FRAME_TYPE_DATA && fields[2] <= UINT8_MAX)
         {
-            size_t token_length = 0U;
-            argument = FskTx_SkipSpaces(argument);
-            while ((*argument >= '0') && (*argument <= '9') &&
-                   (token_length < (sizeof(token) - 1U)))
-            {
-                token[token_length++] = *argument++;
-            }
-            token[token_length] = '\0';
-            if (FskTx_ParseUnsigned(token,
-                                    (field_index < 2U) ? 15U : 255U,
-                                    &fields[field_index]) == 0U)
-            {
-                result = FSK_TX_ERROR_COMMAND;
-                break;
-            }
-        }
-        if ((result == FSK_TX_OK) && (*FskTx_SkipSpaces(argument) == '\0'))
-        {
-            result = FskTx_SetFrameMetadata((uint8_t)fields[0],
-                                            (uint8_t)fields[1],
+            result = FskTx_SetFrameMetadata(FSK_TX_PROTOCOL_VERSION_TIME,
+                                            FSK_TX_FRAME_TYPE_DATA,
                                             (uint8_t)fields[2]);
         }
         else

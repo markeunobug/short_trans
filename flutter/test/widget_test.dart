@@ -3,6 +3,98 @@ import 'package:flutter/material.dart';
 import 'package:short_trans_host/main.dart';
 
 void main() {
+  test('adds only the per-port wire time beyond the default baud', () {
+    const base = Duration(seconds: 2);
+    expect(serialReplyTimeout(base, 115200, 384), base);
+    expect(
+      serialReplyTimeout(base, 9600, 384),
+      const Duration(microseconds: 2366666),
+    );
+    expect(
+      serialReplyTimeout(base, 9600, 512),
+      const Duration(microseconds: 2488889),
+    );
+  });
+
+  testWidgets('TX and RX baud selections are independent across workspaces', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const ShortTransApp());
+    final rates = find
+        .descendant(
+          of: find.byType(ConnectionCard),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is DropdownButton<int>,
+          ),
+        )
+        .hitTestable();
+    expect(rates, findsNWidgets(2));
+    await tester.tap(rates.first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('9600 bps').last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButton<int>>(rates.first).value, 9600);
+    expect(tester.widget<DropdownButton<int>>(rates.last).value, 115200);
+
+    await tester.tap(find.byTooltip('BER 误码率'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButton<int>>(rates.first).value, 9600);
+    expect(tester.widget<DropdownButton<int>>(rates.last).value, 115200);
+  });
+
+  testWidgets('keeps each workspace draft when navigating away and back', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const ShortTransApp());
+
+    Future<void> open(String tooltip) async {
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pumpAndSettle();
+    }
+
+    Finder field(String label) => find.byWidgetPredicate(
+      (widget) => widget is TextField && widget.decoration?.labelText == label,
+    );
+
+    await open('离线试验');
+    await tester.enterText(field('发送帧数'), '23');
+    await tester.enterText(field('启动延时（s）'), '17');
+    await open('功率扫描');
+    await tester.enterText(field('起始幅度'), '52');
+    await open('BER 误码率');
+    await tester.enterText(field('测试包数'), '9');
+
+    await open('离线试验');
+    expect(tester.widget<TextField>(field('发送帧数')).controller!.text, '23');
+    expect(tester.widget<TextField>(field('启动延时（s）')).controller!.text, '17');
+    await open('功率扫描');
+    expect(tester.widget<TextField>(field('起始幅度')).controller!.text, '52');
+    await open('BER 误码率');
+    expect(tester.widget<TextField>(field('测试包数')).controller!.text, '9');
+  });
+
+  test(
+    'uses fresh TX status to distinguish synchronization from later DATA',
+    () {
+      const pending = TxParsedStatus({'mode': '0', 'time_base_pending': '1'});
+      const sending = TxParsedStatus({'mode': '5', 'time_base_pending': '0'});
+      const tone = TxParsedStatus({'mode': '1', 'time_base_pending': '1'});
+
+      expect(sending.transmissionTypeFrom(pending), 'TIME_BASE');
+      expect(sending.transmissionTypeFrom(sending), 'DATA');
+      expect(tone.transmissionTypeFrom(pending), '1700 Hz');
+      expect(sending.transmissionTypeFrom(const TxParsedStatus({})), isNull);
+    },
+  );
+
   testWidgets(
     'connection cards fit unresolved status and selected COM at narrow widths',
     (tester) async {

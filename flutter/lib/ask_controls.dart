@@ -197,7 +197,7 @@ class AskController {
   Future<String> setFskCarrier(FskCarrierConfig config) async {
     final reply = await command(false, config.command);
     final expected = 'OK FSK THRESH margin=${config.marginQ4_4} offset=${config.offsetUnits}';
-    if (!reply.startsWith(expected) || !RegExp(r' pending=[01]\s*$').hasMatch(reply)) {
+    if (!reply.startsWith('$expected ') || !RegExp(r' pending=[01]\s*$').hasMatch(reply)) {
       throw StateError('FSK 阈值未确认：$reply');
     }
     final active = await readFskStatus();

@@ -105,6 +105,18 @@ module demod_trace_tb;
             metric(210+i);
             read_reg('h37,b);if(b!=6) $fatal(1,"event mask %0d",i);
         end
+        arm(128,1); metric(300);
+        @(negedge clk); events=32'h2040;
+        @(negedge clk); events=0;
+        metric(301);
+        read_reg('h37,b); if(b!=1) $fatal(1,"generic timeout/lock loss triggered sync-search capture");
+        @(negedge clk); events=32'h82040;
+        @(negedge clk); events=0;
+        metric(302);
+        read_reg('h37,b); if(b!=3) $fatal(1,"sync-search trigger did not start post history");
+        metric(303);
+        read_reg('h37,b); if(b!=6) $fatal(1,"sync-search capture did not freeze");
+        read_reg('h3e,b); if(b!=2) $fatal(1,"sync-search trigger index");
         $display("demod_trace_tb: PASS"); $finish;
     end
     initial begin #100000000; $fatal(1,"timeout"); end

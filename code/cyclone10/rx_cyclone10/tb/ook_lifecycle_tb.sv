@@ -9,7 +9,7 @@ module ook_lifecycle_tb;
   integer replay_count=0;
   reg [15:0] replay_word=0;
   always #5 clk=~clk;
-  ook_symbol_sync dut(.clk(clk),.reset_n(reset_n),.metric_valid(metric_valid),
+  ook_symbol_sync dut(.clk(clk),.reset_n(reset_n), .soft_clear(1'b0),.metric_valid(metric_valid),
     .energy(energy),.low_threshold(32'd400),.high_threshold(32'd600),
     .parser_busy(parser_busy),.hard_bit(hard_bit),.bit_valid(bit_valid),.bit_value(bit_value),
     .symbol_locked(locked),.candidate_active(candidate),.preamble_detected(preamble),

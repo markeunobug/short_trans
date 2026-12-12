@@ -37,7 +37,7 @@ struct UART_HandleTypeDef {
     uint8_t *pRxBuffPtr;
     void (*RxISR)(UART_HandleTypeDef *);
     UART_Registers *Instance;
-    struct { uint32_t WordLength, Parity; } Init;
+    struct { uint32_t WordLength, Parity, BaudRate; } Init;
 };
 #define HAL_BUSY ((HAL_StatusTypeDef)2)
 #define HAL_UART_ERROR_NONE 0U
@@ -103,6 +103,7 @@ int main(void) {
     DAC_HandleTypeDef dac = { .Instance=DAC1, .DMA_Handle1=&dma };
     TIM_HandleTypeDef tim = { .Instance=TIM4 };
     (void)fail_rearm;
+    (void)clears;
     huart1.Instance = &uart;
     huart1.RxState = HAL_UART_STATE_READY;
     assert(FskTx_Init(&dac, &tim) == FSK_TX_OK);
@@ -115,7 +116,8 @@ int main(void) {
         huart1.RxState == HAL_UART_STATE_BUSY_RX);
     fflush(stdout);
     if (fsk_uart_ore_count != before + 1) return 2;
-    line("TATUS"); assert(strncmp(wire, "OK run=0 mode=0", 15) == 0);
+    line("TATUS"); assert(strcmp(wire, "ERR UART RX\r\n") == 0);
+    line("STATUS"); assert(strncmp(wire, "OK run=0 mode=0", 15) == 0);
     for (unsigned i=0; i<4; ++i) {
         uint32_t mask = 1U << i;
         irq_byte('X', mask); FskUart_Service();
@@ -129,6 +131,7 @@ int main(void) {
     HAL_UART_ErrorCallback(&huart1);
     assert(fsk_uart_ore_count == 3 && huart1.ErrorCode == 0);
     assert(fsk_uart_error_count == 6 && fsk_uart_rearm_fail_count == 0);
+    line("");
     line("UART DIAG"); assert(strstr(wire, "ore=3 fe=1 ne=1 pe=1"));
     line("STOP"); assert(strcmp(wire, "OK\r\n") == 0);
     line("STATUS"); assert(strncmp(wire, "OK run=0 mode=0", 15) == 0);
@@ -146,7 +149,7 @@ def main():
     out.mkdir(parents=True)
     source = (PROJECT / "Core/Src/main.c").read_text()
     vendor = (PROJECT / "Drivers/STM32G4xx_HAL_Driver/Src/stm32g4xx_hal_uart.c").read_text()
-    preamble = PREAMBLE.replace("typedef struct { uint32_t ErrorCode; } UART_HandleTypeDef;", UART_TYPES)
+    preamble = PREAMBLE.replace("typedef struct { uint32_t ErrorCode, RxState; struct { uint32_t BaudRate; } Init; } UART_HandleTypeDef;", UART_TYPES)
     preamble = re.sub(r"static HAL_StatusTypeDef HAL_UART_Receive_IT\(.*?\n}",
         "HAL_StatusTypeDef HAL_UART_Receive_IT(UART_HandleTypeDef *, uint8_t *, uint16_t);",
         preamble, flags=re.S)
@@ -157,6 +160,7 @@ def main():
         section(source, "0") + section(source, "4") + functions + CHECKS)
     command = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
         "-I" + str(PROJECT / "Core/Inc"), "-I" + str(PROJECT / "Tests/hal_mock"),
+        "-I" + str(PROJECT.parent),
         str(harness), str(PROJECT / "Core/Src/fsk_tx.c"),
         str(PROJECT / "Tests/hal_mock/hal_mock.c"), "-o", str(out / "vendor_uart.exe")]
     with (out / "compile.log").open("w") as log:

@@ -92,6 +92,7 @@ try {
         $vlogArgs += "+incdir+$includeDir"
     }
     $vlogArgs += $rtlSources
+    $vlogArgs += (Join-Path $projectRoot 'rx_cyclone10.v')
     $vlogArgs += @($tests.File)
     & vlog @vlogArgs 2>&1 | Tee-Object -FilePath (Join-Path $logRoot 'vlog.log')
     if ($LASTEXITCODE -ne 0) {
@@ -112,7 +113,7 @@ try {
     $skipped = 0
     foreach ($test in $tests) {
         $logPath = Join-Path $logRoot ($test.Module + '.log')
-        $vsimArgs = @('-c', '-lib', 'work', $test.Module, '-l', $logPath)
+        $vsimArgs = @('-c', '-novopt', '-lib', 'work', $test.Module, '-l', $logPath)
         if ($test.Module -in @('integration_vector_contract_tb', 'integration_rx_chain_tb')) {
             if (-not $vectorScenario) {
                 Write-Host "[$($test.Group)] $($test.Module): FAIL (generated manifest missing)"
@@ -141,7 +142,7 @@ try {
         if ($text -match 'SKIP:\s*END_TO_END_RTL_NOT_READY') {
             Write-Host "[$($test.Group)] $($test.Module): SKIP (end-to-end RTL not integrated)"
             $skipped++
-        } elseif ($exitCode -ne 0 -or $text -match '(?im)^\s*(\*\*\s+)?(Error|Fatal):' -or $text -match '(?im)\bFAIL(?:\s|:|\()') {
+        } elseif ($exitCode -ne 0 -or $text -match '(?im)^\s*(#\s*)?(\*\*\s+)?(Error|Fatal):' -or $text -match '(?im)\bFAIL(?:\s|:|\()') {
             Write-Host "[$($test.Group)] $($test.Module): FAIL (see $logPath)"
             $failed++
         } elseif ($text -match '(?im)\bPASS(?:\s|:|\))') {
